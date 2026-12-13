@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8" />
+    <title>bajam</title>
+
+    <script src="https://unpkg.com/htmx.org@2.0.8"></script>
+
+    <link rel="stylesheet" href="{{ crate::routes::paths::STATIC }}/style.css"/>
+    <link rel="icon" href="{{ crate::routes::paths::STATIC }}/favicon.ico"/>
+
+</head>
+
+<body>
+
+    <div class="topbar" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:1rem;">
+        <h2 style="margin:0;">Welcome {{ username }}</h2>
+        <form action="{{ crate::routes::paths::LOGOUT }}" method="POST" style="margin:0;">
+            <button type="submit">Logout</button>
+        </form>
+    </div>
+
+</body>
+</html>
