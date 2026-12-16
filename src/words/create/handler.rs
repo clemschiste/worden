@@ -1,3 +1,4 @@
+//! For eventual api support
 use axum::{Json, extract::State, http::StatusCode};
 
 use crate::{config::state::AppState, words::{create::service::{insert_adjective, insert_noun, insert_verb}, error::to_http, model::{WordParams, WordPost}}};

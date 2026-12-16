@@ -1,20 +1,22 @@
 CREATE TABLE words (
     id INTEGER PRIMARY KEY,
     word TEXT NOT NULL,
-    translation TEXT NOT NULL
+    translation TEXT NOT NULL,
+
+    UNIQUE (word)
 );
 
 CREATE TABLE nouns (
     word_id INTEGER PRIMARY KEY REFERENCES words(id)
         ON DELETE CASCADE,
     gender TEXT NOT NULL CHECK (gender IN ('de', 'het')),
-    plural TEXT
+    plural TEXT NOT NULL
 );
 
 CREATE TABLE verbs (
     word_id INTEGER PRIMARY KEY REFERENCES words(id)
         ON DELETE CASCADE,
-    past_participle TEXT
+    past_participle TEXT NOT NULL
 );
 
 CREATE TABLE verb_conjugations (

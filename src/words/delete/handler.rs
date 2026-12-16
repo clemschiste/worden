@@ -1,3 +1,4 @@
+//! For eventual api support
 use axum::{extract::{Path, State}, http::StatusCode};
 
 use crate::{config::state::AppState, words::error::to_http};

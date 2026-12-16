@@ -70,13 +70,13 @@ pub enum WordParams {
     Verb { params: Verb },
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug)]
 pub enum Gender {
     Het,
     De,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
 pub enum Auxiliary {
     Zijn,
     Hebben,

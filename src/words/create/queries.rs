@@ -67,7 +67,7 @@ pub async fn sql_insert_verb(
 
   sqlx::query(
     r#"
-      INSERT INTO verbs (word_id, past_principle)
+      INSERT INTO verbs (word_id, past_participle)
       VALUES (?, ?)
     "#
   )
@@ -92,7 +92,7 @@ pub async fn sql_insert_adjective(
 
   let word_id: i64 = sqlx::query_scalar(
     r#"
-      INSERT INTO adjectives (word, translation)
+      INSERT INTO words (word, translation)
       VALUES (?, ?)
       RETURNING id
     "#
@@ -104,7 +104,7 @@ pub async fn sql_insert_adjective(
 
   sqlx::query(
     r#"
-      INSERT INTO nouns (word_id, comparative, superlative)
+      INSERT INTO adjectives (word_id, comparative, superlative)
       VALUES (?, ?, ?)
     "#
   )

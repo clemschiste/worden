@@ -1,0 +1,76 @@
+use std::collections::HashMap;
+
+use sqlx::SqlitePool;
+use tokio::sync::{mpsc::{Receiver, Sender}, oneshot, watch};
+use uuid::Uuid;
+
+use crate::{challenges::model::{Challenge, ChallengeKind, ChallengeRequest, Pair}, core::error::CoreError, words::model::{WordParams, WordPost}};
+use crate::words::create::service::*;
+
+pub struct Core {
+    pub command_rx: Receiver<CoreCommand>,
+    pub snapshot_tx: watch::Sender<Snapshot>,
+    pub challenge_tx: Sender<Challenge>,
+    pub challenge_book: HashMap<Uuid, String>,
+}
+
+pub struct CoreHandle {
+    pub command_tx: Sender<CoreCommand>,
+    pub snapshot_rx: watch::Receiver<Snapshot>,
+    pub challenge_rx: Receiver<Challenge>,
+}
+
+pub enum CoreCommand {
+    Entry { entry: WordPost },
+    ChallengeRequest { request: ChallengeRequest },
+    ChallengeResponse { id: Uuid, response: String, oneshot: oneshot::Sender<bool> }
+}
+
+pub struct Snapshot {
+    pub word_count: u32,
+}
+
+impl Core {
+    pub async fn handle_command(&mut self, command: CoreCommand, db: &SqlitePool) -> Result<(), CoreError> {
+        match command {
+
+          // Insertion of a new word
+            CoreCommand::Entry { entry } => 
+                match entry.params {
+                    WordParams::Noun { params } => insert_noun(db, entry.word, entry.translation, params).await.map_err(|_| CoreError::DatabaseError)?,
+                    WordParams::Verb { params } => insert_verb(db, entry.word, entry.translation, params).await.map_err(|_| CoreError::DatabaseError)?,
+                    WordParams::Adjective { params } => insert_adjective(db, entry.word, entry.translation, params).await.map_err(|_| CoreError::DatabaseError)?,
+                },
+
+          // Challenges
+            CoreCommand::ChallengeRequest { request } => {
+                let context = match &request.kind {
+                  ChallengeKind::PastParticipate => "Find the past principle of the following verb".to_string(),
+                };
+
+                let pair = Pair::from_request(request, db).await.map_err(|_| CoreError::DatabaseError)?;
+
+                let challenge = Challenge { id: Uuid::new_v4(), context, word: pair.word };
+
+                self.challenge_book.insert(challenge.id, pair.response);
+                self.challenge_tx.send(challenge).await.map_err(|_| CoreError::ChannelClosed)?;
+            },
+          
+          // Response
+            CoreCommand::ChallengeResponse { id, response, oneshot } => {
+              // dbg!(&response);
+              if let Some(truth) = self.challenge_book.get(&id)  {
+                if response == *truth {
+                  oneshot.send(true).unwrap();
+                } else {
+                  oneshot.send(false).unwrap()
+                }
+              } else {
+                eprintln!("challenge not found");
+              }
+            },
+        };
+
+        Ok(())
+    }
+}

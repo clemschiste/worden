@@ -7,3 +7,6 @@ test:
 prep:
     cargo sqlx prepare --database-url sqlite://./data/app.db
 
+migrate:
+    sqlx migrate run --database-url sqlite://./data/app.db
+

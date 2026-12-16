@@ -1,7 +1,4 @@
-pub mod auth;
+pub mod challenges;
 pub mod config;
-pub mod middleware;
-pub mod routes;
-pub mod session;
-pub mod user;
+pub mod core;
 pub mod words;
