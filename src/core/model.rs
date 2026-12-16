@@ -46,6 +46,7 @@ impl Core {
             CoreCommand::ChallengeRequest { request } => {
                 let context = match &request.kind {
                   ChallengeKind::PastParticipate => "Find the past principle of the following verb".to_string(),
+                  ChallengeKind::Translate => "Find the translation for the following word.".to_string(),
                 };
 
                 let pair = Pair::from_request(request, db).await.map_err(|_| CoreError::DatabaseError)?;

@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "\n            SELECT words.word, verbs.past_participle AS response\n            FROM verbs\n            INNER JOIN words\n                ON verbs.word_id=words.id\n            LIMIT 20;\n        ",
+  "query": "\n            SELECT words.word, words.translation AS response\n            FROM words\n            ORDER BY RANDOM()\n            LIMIT 1;\n        ",
   "describe": {
     "columns": [
       {
@@ -20,8 +20,8 @@
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "verbs",
-            "name": "past_participle"
+            "table": "words",
+            "name": "translation"
           }
         }
       }
@@ -34,5 +34,5 @@
       false
     ]
   },
-  "hash": "057a58f7d4886356e2ce1d22b591ea976a9f22774b98f0919408e459435e9f31"
+  "hash": "bde55c37fbd2f918eb7598840c826846c732b4757a350e4298d29ac2350344bc"
 }

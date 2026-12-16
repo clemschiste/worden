@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            SELECT words.word, verbs.past_participle AS response\n            FROM verbs\n            INNER JOIN words\n                ON verbs.word_id=words.id\n            ORDER BY RANDOM()\n            LIMIT 1;\n        ",
+  "describe": {
+    "columns": [
+      {
+        "name": "word",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "words",
+            "name": "word"
+          }
+        }
+      },
+      {
+        "name": "response",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "verbs",
+            "name": "past_participle"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "3353c0c7023420c35f647671f6aed929f7cefdd7c48ee113271379b3fe86fa45"
+}

@@ -228,6 +228,7 @@ struct App {
     character: CharacterState,
     stats: StatsState,
     active_zone: Zone,
+    current_challenge_kind: ChallengeKind,
     should_quit: bool,
 }
 
@@ -239,6 +240,7 @@ impl App {
             character: CharacterState::new(),
             stats: StatsState::new(),
             active_zone: Zone::AddWord,
+            current_challenge_kind: ChallengeKind::all()[0],
             should_quit: false,
         }
     }
@@ -566,13 +568,29 @@ impl App {
             KeyCode::Char('q') | KeyCode::Char('Q') => {
                 return AppAction::Quit;
             }
+            KeyCode::Up => {
+                let kinds = ChallengeKind::all();
+                let idx = kinds
+                    .iter()
+                    .position(|k| *k == self.current_challenge_kind)
+                    .unwrap_or(0);
+                self.current_challenge_kind = kinds[(idx + kinds.len() - 1) % kinds.len()];
+            }
+            KeyCode::Down => {
+                let kinds = ChallengeKind::all();
+                let idx = kinds
+                    .iter()
+                    .position(|k| *k == self.current_challenge_kind)
+                    .unwrap_or(0);
+                self.current_challenge_kind = kinds[(idx + 1) % kinds.len()];
+            }
             KeyCode::Left | KeyCode::Right => {
                 chall.request();
                 let _ = core_handle
                     .command_tx
                     .try_send(CoreCommand::ChallengeRequest {
                         request: ChallengeRequest {
-                            kind: ChallengeKind::PastParticipate,
+                            kind: self.current_challenge_kind,
                         },
                     });
             }
@@ -756,7 +774,7 @@ fn ui(f: &mut Frame, app: &App) {
     let stats_active = app.active_zone == Zone::Stats;
 
     render_add_word(f, top_row[0], &app.add_word, add_word_active);
-    render_challenge(f, top_row[1], &app.challenge, challenge_active);
+    render_challenge(f, top_row[1], &app.challenge, challenge_active, &app.current_challenge_kind);
     render_character(f, bottom_row[0], &app.character, character_active);
     render_stats(f, bottom_row[1], &app.stats, stats_active);
 
@@ -771,8 +789,10 @@ fn ui(f: &mut Frame, app: &App) {
             format!("Tab: next zone | Shift+Tab: previous zone | Up/Down: navigate | Enter: submit | q: quit{}", status_text)
         }
         Zone::Challenge => {
-            "Tab: next zone | Shift+Tab: previous zone | Left/Right : new challenge | q: quit"
-                .to_string()
+            format!(
+                "Tab: next zone | Shift+Tab: previous zone | Up/Down: kind | Left/Right: new challenge | q: quit (current: {})",
+                app.current_challenge_kind.label()
+            )
         }
         Zone::Character => "Tab: next zone | Shift+Tab: previous zone | q: quit".to_string(),
         Zone::Stats => "Tab: next zone | Shift+Tab: previous zone | q: quit".to_string(),
@@ -795,20 +815,33 @@ fn render_add_word(f: &mut Frame, area: Rect, form: &AddWordState, active: bool)
             Style::default().fg(ACTIVE_FG).bg(ACTIVE_BG)
         } else {
             Style::default().fg(HINT_COLOR)
-        });
+        })
+        .padding(1.into());
     f.render_widget(block.clone(), area);
     let inner = block.inner(area);
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints(vec![Constraint::Length(1); 6])
+        .constraints([
+            Constraint::Length(1), // Word
+            Constraint::Length(1), // Translation
+            Constraint::Length(1), // Spacer
+            Constraint::Length(1), // Type
+            Constraint::Length(1), // Spacer
+            Constraint::Length(1), // Dynamic 1
+            Constraint::Length(1), // Dynamic 2
+            Constraint::Length(1), // Spacer
+            Constraint::Length(1), // Submit
+        ])
         .split(inner);
 
     let focused_style = Style::default().bg(ACTIVE_BG).fg(ACTIVE_FG);
     let normal_style = Style::default().fg(TEXT_COLOR).bg(BG_COLOR);
 
+    let cursor = |focused: bool| if focused { "▶ " } else { "  " };
+
     // Word
-    let word_prefix = if form.focus == 0 { "> " } else { "  " };
+    let word_prefix = cursor(form.focus == 0);
     let word =
         Paragraph::new(format!("{}Word: {}", word_prefix, form.word)).style(if form.focus == 0 {
             focused_style
@@ -818,7 +851,7 @@ fn render_add_word(f: &mut Frame, area: Rect, form: &AddWordState, active: bool)
     f.render_widget(word, chunks[0]);
 
     // Translation
-    let trans_prefix = if form.focus == 1 { "> " } else { "  " };
+    let trans_prefix = cursor(form.focus == 1);
     let translation = Paragraph::new(format!("{}Translation: {}", trans_prefix, form.translation))
         .style(if form.focus == 1 {
             focused_style
@@ -827,10 +860,14 @@ fn render_add_word(f: &mut Frame, area: Rect, form: &AddWordState, active: bool)
         });
     f.render_widget(translation, chunks[1]);
 
+    // Spacer
+    let spacer1 = Paragraph::new("").style(normal_style);
+    f.render_widget(spacer1, chunks[2]);
+
     // Type
-    let type_prefix = if form.focus == 2 { "> " } else { "  " };
+    let type_prefix = cursor(form.focus == 2);
     let wtype = Paragraph::new(format!(
-        "{}Type: {} (Left/Right to change)",
+        "{}Type: {} (←/→ to change)",
         type_prefix,
         form.word_type.label()
     ))
@@ -839,10 +876,14 @@ fn render_add_word(f: &mut Frame, area: Rect, form: &AddWordState, active: bool)
     } else {
         normal_style
     });
-    f.render_widget(wtype, chunks[2]);
+    f.render_widget(wtype, chunks[3]);
+
+    // Spacer
+    let spacer2 = Paragraph::new("").style(normal_style);
+    f.render_widget(spacer2, chunks[4]);
 
     // Dynamic field 1
-    let dyn1_prefix = if form.focus == 3 { "> " } else { "  " };
+    let dyn1_prefix = cursor(form.focus == 3);
     let dyn1 = Paragraph::new(format!(
         "{}{}: {}",
         dyn1_prefix,
@@ -854,10 +895,10 @@ fn render_add_word(f: &mut Frame, area: Rect, form: &AddWordState, active: bool)
     } else {
         normal_style
     });
-    f.render_widget(dyn1, chunks[3]);
+    f.render_widget(dyn1, chunks[5]);
 
     // Dynamic field 2
-    let dyn2_prefix = if form.focus == 4 { "> " } else { "  " };
+    let dyn2_prefix = cursor(form.focus == 4);
     let dyn2 = Paragraph::new(format!(
         "{}{}: {}",
         dyn2_prefix,
@@ -869,32 +910,37 @@ fn render_add_word(f: &mut Frame, area: Rect, form: &AddWordState, active: bool)
     } else {
         normal_style
     });
-    f.render_widget(dyn2, chunks[4]);
+    f.render_widget(dyn2, chunks[6]);
+
+    // Spacer
+    let spacer3 = Paragraph::new("").style(normal_style);
+    f.render_widget(spacer3, chunks[7]);
 
     // Submit
-    let submit_prefix = if form.focus == 5 { "> " } else { "  " };
+    let submit_prefix = cursor(form.focus == 5);
     let submit_style = if form.focus == 5 {
         focused_style
     } else {
         normal_style
     };
     let submit = Paragraph::new(format!("{}Submit (Enter)", submit_prefix)).style(submit_style);
-    f.render_widget(submit, chunks[5]);
+    f.render_widget(submit, chunks[8]);
 }
 
-fn render_challenge(f: &mut Frame, area: Rect, chall: &ChallengeState, active: bool) {
+fn render_challenge(f: &mut Frame, area: Rect, chall: &ChallengeState, active: bool, current_kind: &ChallengeKind) {
     let block = Block::default()
         .borders(Borders::ALL)
         .title(if active {
-            " Challenge (active) "
+            format!(" Challenge — {} (active) ", current_kind.label())
         } else {
-            " Challenge "
+            format!(" Challenge — {} ", current_kind.label())
         })
         .border_style(if active {
             Style::default().fg(ACTIVE_FG).bg(ACTIVE_BG)
         } else {
             Style::default().fg(HINT_COLOR)
-        });
+        })
+        .padding(1.into());
     f.render_widget(block.clone(), area);
     let inner = block.inner(area);
 
@@ -951,7 +997,7 @@ fn render_challenge(f: &mut Frame, area: Rect, chall: &ChallengeState, active: b
             "Incorrect.".to_string()
         }
     } else {
-        "Response sent (waiting for validation)...".to_string()
+        "".to_string()
     };
     if !feedback.is_empty() {
         let feedback_style = if chall.validation == Some(true) {
@@ -991,7 +1037,8 @@ fn render_character(f: &mut Frame, area: Rect, char_state: &CharacterState, acti
             Style::default().fg(ACTIVE_FG).bg(ACTIVE_BG)
         } else {
             Style::default().fg(HINT_COLOR)
-        });
+        })
+        .padding(1.into());
     f.render_widget(block.clone(), area);
     let inner = block.inner(area);
 
@@ -1037,7 +1084,8 @@ fn render_stats(f: &mut Frame, area: Rect, _stats: &StatsState, active: bool) {
             Style::default().fg(ACTIVE_FG).bg(ACTIVE_BG)
         } else {
             Style::default().fg(HINT_COLOR)
-        });
+        })
+        .padding(1.into());
     f.render_widget(block.clone(), area);
     let inner = block.inner(area);
 
