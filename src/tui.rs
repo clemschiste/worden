@@ -774,7 +774,13 @@ fn ui(f: &mut Frame, app: &App) {
     let stats_active = app.active_zone == Zone::Stats;
 
     render_add_word(f, top_row[0], &app.add_word, add_word_active);
-    render_challenge(f, top_row[1], &app.challenge, challenge_active, &app.current_challenge_kind);
+    render_challenge(
+        f,
+        top_row[1],
+        &app.challenge,
+        challenge_active,
+        &app.current_challenge_kind,
+    );
     render_character(f, bottom_row[0], &app.character, character_active);
     render_stats(f, bottom_row[1], &app.stats, stats_active);
 
@@ -927,7 +933,13 @@ fn render_add_word(f: &mut Frame, area: Rect, form: &AddWordState, active: bool)
     f.render_widget(submit, chunks[8]);
 }
 
-fn render_challenge(f: &mut Frame, area: Rect, chall: &ChallengeState, active: bool, current_kind: &ChallengeKind) {
+fn render_challenge(
+    f: &mut Frame,
+    area: Rect,
+    chall: &ChallengeState,
+    active: bool,
+    current_kind: &ChallengeKind,
+) {
     let block = Block::default()
         .borders(Borders::ALL)
         .title(if active {

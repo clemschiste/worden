@@ -68,6 +68,7 @@ impl ChallengeKind {
     }
 }
 
+#[derive(Debug)]
 pub enum ChallengeError {
     Database(String)
 }

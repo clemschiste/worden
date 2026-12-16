@@ -1,5 +1,5 @@
-#[derive(Debug, PartialEq)]
-pub enum CoreError {
-    DatabaseError,
+pub enum AppError {
+    Challenge(String),
+    Database(String),
     ChannelClosed,
 }
