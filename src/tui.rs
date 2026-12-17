@@ -12,10 +12,13 @@ use ratatui::{
     Frame, Terminal,
 };
 
-use crate::words::model::{Adjective, Auxiliary, Gender, Noun, Verb, WordParams, WordPost};
 use crate::{
     challenges::model::{ChallengeKind, ChallengeRequest},
     core::model::{CoreCommand, CoreHandle},
+};
+use crate::{
+    core::error::AppError,
+    words::model::{Adjective, Auxiliary, Gender, Noun, Verb, WordParams, WordPost},
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -586,14 +589,24 @@ impl App {
             }
             KeyCode::Left | KeyCode::Right => {
                 chall.request();
+                let (core_response_tx, mut core_response_rx) =
+                    oneshot::channel::<Result<(), AppError>>();
+
                 let _ = core_handle
                     .command_tx
                     .try_send(CoreCommand::ChallengeRequest {
                         request: ChallengeRequest {
                             kind: self.current_challenge_kind,
+                            oneshot: core_response_tx,
                         },
                     });
+
+                if core_response_rx.try_recv().is_err() {
+                    chall.received = false;
+                    chall.empty = true;
+                }
             }
+
             KeyCode::Enter => {
                 if chall.received && !chall.empty {
                     let (result_tx, result_rx) = oneshot::channel::<bool>();
@@ -678,11 +691,18 @@ impl CoreHandle {
         let mut app = App::new();
 
         // Demander un challenge dès le démarrage (affiché par défaut).
+        let (core_response_tx, mut core_response_rx) = oneshot::channel::<Result<(), AppError>>();
+
         let _ = self.command_tx.try_send(CoreCommand::ChallengeRequest {
             request: ChallengeRequest {
                 kind: ChallengeKind::PastParticipate,
+                oneshot: core_response_tx,
             },
         });
+
+        if core_response_rx.try_recv().is_err() {
+            app.challenge.empty = true;
+        }
 
         loop {
             // Poll pour un challenge produit par le core (non bloquant).
@@ -997,7 +1017,10 @@ fn render_challenge(
     let input_para = Paragraph::new(format!("Your answer: {}", chall.user_input))
         .style(input_style)
         .block(Block::default().borders(Borders::NONE));
-    f.render_widget(input_para, chunks[2]);
+
+    if !chall.empty {
+        f.render_widget(input_para, chunks[2]);
+    }
 
     // Feedback de validation.
     let feedback = if chall.empty || chall.waiting {

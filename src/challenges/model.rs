@@ -1,10 +1,14 @@
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
-#[derive(Serialize, Deserialize, Debug)]
+use crate::core::error::AppError;
+
+#[derive(Debug)]
 pub struct ChallengeRequest {
     pub kind: ChallengeKind,
+    pub oneshot: oneshot::Sender<Result<(), AppError>>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
