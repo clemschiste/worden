@@ -1,5 +1,5 @@
 use std::{fs::OpenOptions, path::Path};
-use sqlx::{Pool, Sqlite, SqlitePool, sqlite::SqlitePoolOptions, migrate::Migrator};
+use sqlx::{Pool, Sqlite, SqlitePool, migrate::Migrator, sqlite::{SqliteConnectOptions, SqlitePoolOptions}};
 
 use crate::config::config::AppConfig;
 
@@ -12,7 +12,6 @@ pub struct AppState {
 
 pub async fn db_connect(path: &str) -> Result<Pool<Sqlite>, sqlx::Error> {
     // Check if path exists
-    dbg!(&path);
     let db_exists = Path::new(path).try_exists()?;
 
     // If it does not exists, create it
@@ -33,10 +32,13 @@ pub async fn db_connect(path: &str) -> Result<Pool<Sqlite>, sqlx::Error> {
 
     print!("Connecting to db at {}... ", database_url);
 
-    // this piece of code is also common to bin/setup.rs file
     let db = SqlitePoolOptions::new()
         .max_connections(3)
-        .connect(&database_url)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(path)
+                .foreign_keys(true)
+            )
         .await?;
 
     print!("Checking for migrations... ");

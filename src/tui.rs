@@ -1,14 +1,17 @@
 use std::io;
 use std::time::Duration;
 
-use crossterm::event::{Event, KeyCode, KeyEvent};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use ratatui::{
-    layout::{Constraint, Direction, Layout, Rect},
-    style::{Color, Style},
-    widgets::{Block, Borders, Paragraph},
+    layout::{Alignment, Constraint, Direction, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{
+        Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap,
+    },
     Frame, Terminal,
 };
 
@@ -47,12 +50,27 @@ enum Status {
     Error(String),
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Zone {
     AddWord,
     Challenge,
     Character,
     Stats,
+}
+
+impl Zone {
+    fn all() -> [Zone; 4] {
+        [Zone::AddWord, Zone::Challenge, Zone::Character, Zone::Stats]
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            Zone::AddWord => "Add word",
+            Zone::Challenge => "Challenge",
+            Zone::Character => "Character",
+            Zone::Stats => "Stats",
+        }
+    }
 }
 
 /// Action qu'un gestionnaire de zone peut demander à l'app d'exécuter.
@@ -61,6 +79,7 @@ enum AppAction {
     SwitchZone,
     SwitchZoneBack,
     Quit,
+    ReloadChallenge,
 }
 
 struct AddWordState {
@@ -182,14 +201,14 @@ impl ChallengeState {
         }
     }
 
-    fn set_challenge(&mut self, id: Uuid, word: String, context: String) {
+    fn set_challenge(&mut self, id: Uuid, word: String, context: String, empty: bool) {
         self.id = id;
         self.context = context;
         self.word = word;
         self.user_input = String::new();
         self.waiting = false;
         self.received = true;
-        self.empty = false;
+        self.empty = empty;
         self.validation = None;
         self.result_rx = None;
     }
@@ -217,11 +236,13 @@ impl CharacterState {
     }
 }
 
-struct StatsState;
+struct StatsState {
+    word_count: u32,
+}
 
 impl StatsState {
     fn new() -> Self {
-        Self
+        Self { word_count: 0 }
     }
 }
 
@@ -232,7 +253,10 @@ struct App {
     stats: StatsState,
     active_zone: Zone,
     current_challenge_kind: ChallengeKind,
+    needs_first_challenge: bool,
     should_quit: bool,
+    sidebar_focused: bool,
+    show_help: bool,
 }
 
 impl App {
@@ -243,12 +267,64 @@ impl App {
             character: CharacterState::new(),
             stats: StatsState::new(),
             active_zone: Zone::AddWord,
-            current_challenge_kind: ChallengeKind::all()[0],
+            current_challenge_kind: ChallengeKind::all()[1],
+            needs_first_challenge: true,
             should_quit: false,
+            sidebar_focused: false,
+            show_help: false,
         }
     }
 
     fn handle_key(&mut self, key: KeyEvent, core_handle: &CoreHandle) {
+        // Ctrl+C is always safe to quit, even inside text inputs.
+        if key
+            .modifiers
+            .contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+        {
+            self.should_quit = true;
+            return;
+        }
+
+        // While the help overlay is open, any close key dismisses it.
+        if self.show_help {
+            if matches!(
+                key.code,
+                KeyCode::Esc
+                    | KeyCode::Enter
+                    | KeyCode::F(1)
+                    | KeyCode::Char('?')
+                    | KeyCode::Char('q')
+            ) {
+                self.show_help = false;
+            }
+            return;
+        }
+
+        if key.code == KeyCode::F(1) {
+            self.show_help = true;
+            return;
+        }
+
+        if self.sidebar_focused {
+            self.handle_sidebar_key(key);
+            return;
+        }
+
+        // Esc always brings focus back to the sidebar.
+        if key.code == KeyCode::Esc {
+            self.sidebar_focused = true;
+            return;
+        }
+
+        // '?' opens help in zones without a text input.
+        if key.code == KeyCode::Char('?')
+            && matches!(self.active_zone, Zone::Character | Zone::Stats)
+        {
+            self.show_help = true;
+            return;
+        }
+
         // On extrait les champs pour pouvoir les emprunter mutablement séparément.
         match self.active_zone {
             Zone::AddWord => {
@@ -265,6 +341,20 @@ impl App {
                     AppAction::Quit => {
                         self.should_quit = true;
                         self.add_word = form;
+                    }
+                    AppAction::ReloadChallenge => {
+                        self.add_word = form;
+                        if self.needs_first_challenge {
+                            self.needs_first_challenge = false;
+                            let (challenge_response_tx, _challenge_response_rx) =
+                                oneshot::channel::<Result<(), AppError>>();
+                            let _ = core_handle.command_tx.try_send(CoreCommand::ChallengeRequest {
+                                request: ChallengeRequest {
+                                    kind: self.current_challenge_kind,
+                                    oneshot: challenge_response_tx,
+                                },
+                            });
+                        }
                     }
                     AppAction::None => {
                         self.add_word = form;
@@ -289,6 +379,9 @@ impl App {
                     AppAction::None => {
                         self.challenge = chall;
                     }
+                    AppAction::ReloadChallenge => {
+                        self.challenge = chall;
+                    }
                 }
             }
             Zone::Character => {
@@ -307,6 +400,9 @@ impl App {
                         self.character = char_state;
                     }
                     AppAction::None => {
+                        self.character = char_state;
+                    }
+                    AppAction::ReloadChallenge => {
                         self.character = char_state;
                     }
                 }
@@ -329,8 +425,40 @@ impl App {
                     AppAction::None => {
                         self.stats = stats;
                     }
+                    AppAction::ReloadChallenge => {
+                        self.stats = stats;
+                    }
                 }
             }
+        }
+    }
+
+    // --- Sidebar navigation -------------------------------------------------
+
+    fn handle_sidebar_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Up | KeyCode::Left | KeyCode::BackTab => self.switch_zone_back(),
+            KeyCode::Down | KeyCode::Right | KeyCode::Tab => self.switch_zone(),
+            KeyCode::Enter => self.sidebar_focused = false,
+            KeyCode::Char('1') => {
+                self.active_zone = Zone::AddWord;
+                self.sidebar_focused = false;
+            }
+            KeyCode::Char('2') => {
+                self.active_zone = Zone::Challenge;
+                self.sidebar_focused = false;
+            }
+            KeyCode::Char('3') => {
+                self.active_zone = Zone::Character;
+                self.sidebar_focused = false;
+            }
+            KeyCode::Char('4') => {
+                self.active_zone = Zone::Stats;
+                self.sidebar_focused = false;
+            }
+            KeyCode::Char('q') | KeyCode::Char('Q') => self.should_quit = true,
+            KeyCode::Char('?') => self.show_help = true,
+            _ => {}
         }
     }
 
@@ -369,12 +497,6 @@ impl App {
             KeyCode::BackTab => {
                 return AppAction::SwitchZoneBack;
             }
-            KeyCode::Char('q') | KeyCode::Char('Q') => {
-                return AppAction::Quit;
-            }
-            KeyCode::Esc => {
-                form.focus = 0;
-            }
             KeyCode::Up => {
                 form.focus = form.focus.saturating_sub(1);
             }
@@ -383,7 +505,9 @@ impl App {
             }
             KeyCode::Enter => {
                 if form.focus == form.total_fields() - 1 {
-                    Self::submit_word(form, core_handle);
+                    if Self::submit_word(form, core_handle) {
+                        return AppAction::ReloadChallenge;
+                    }
                 } else if form.focus == 2 {
                     self.cycle_word_type(form);
                 } else if form.focus == 3 {
@@ -533,7 +657,7 @@ impl App {
         }
     }
 
-    fn submit_word(form: &mut AddWordState, core_handle: &CoreHandle) {
+    fn submit_word(form: &mut AddWordState, core_handle: &CoreHandle) -> bool {
         match form.build_word_post() {
             Ok(entry) => match core_handle
                 .command_tx
@@ -542,13 +666,16 @@ impl App {
                 Ok(()) => {
                     form.status = Some(Status::Info("Word added successfully.".into()));
                     *form = AddWordState::new();
+                    true
                 }
                 Err(_) => {
                     form.status = Some(Status::Error("Failed to send command to core.".into()));
+                    false
                 }
             },
             Err(e) => {
                 form.status = Some(Status::Error(format!("Validation error: {}", e)));
+                false
             }
         }
     }
@@ -568,9 +695,6 @@ impl App {
             KeyCode::BackTab => {
                 return AppAction::SwitchZoneBack;
             }
-            KeyCode::Char('q') | KeyCode::Char('Q') => {
-                return AppAction::Quit;
-            }
             KeyCode::Up => {
                 let kinds = ChallengeKind::all();
                 let idx = kinds
@@ -588,25 +712,26 @@ impl App {
                 self.current_challenge_kind = kinds[(idx + 1) % kinds.len()];
             }
             KeyCode::Left | KeyCode::Right => {
-                chall.request();
-                let (core_response_tx, mut core_response_rx) =
-                    oneshot::channel::<Result<(), AppError>>();
+                if chall.received {
+                    chall.request();
+                    let (core_response_tx, mut core_response_rx) =
+                        oneshot::channel::<Result<(), AppError>>();
 
-                let _ = core_handle
-                    .command_tx
-                    .try_send(CoreCommand::ChallengeRequest {
-                        request: ChallengeRequest {
-                            kind: self.current_challenge_kind,
-                            oneshot: core_response_tx,
-                        },
-                    });
+                    let _ = core_handle
+                        .command_tx
+                        .try_send(CoreCommand::ChallengeRequest {
+                            request: ChallengeRequest {
+                                kind: self.current_challenge_kind,
+                                oneshot: core_response_tx,
+                            },
+                        });
 
-                if core_response_rx.try_recv().is_err() {
-                    chall.received = false;
-                    chall.empty = true;
+                    if core_response_rx.try_recv().is_err() {
+                        chall.received = false;
+                        chall.empty = true;
+                    }
                 }
             }
-
             KeyCode::Enter => {
                 if chall.received && !chall.empty {
                     let (result_tx, result_rx) = oneshot::channel::<bool>();
@@ -622,9 +747,6 @@ impl App {
             }
             KeyCode::Backspace => {
                 chall.user_input.pop();
-            }
-            KeyCode::Esc => {
-                // Rien de spécial pour l'instant
             }
             KeyCode::Char(c) => {
                 chall.user_input.push(c);
@@ -691,25 +813,21 @@ impl CoreHandle {
         let mut app = App::new();
 
         // Demander un challenge dès le démarrage (affiché par défaut).
-        let (core_response_tx, mut core_response_rx) = oneshot::channel::<Result<(), AppError>>();
+        let (core_response_tx, _core_response_rx) = oneshot::channel::<Result<(), AppError>>();
 
         let _ = self.command_tx.try_send(CoreCommand::ChallengeRequest {
             request: ChallengeRequest {
-                kind: ChallengeKind::PastParticipate,
+                kind: ChallengeKind::Translate,
                 oneshot: core_response_tx,
             },
         });
-
-        if core_response_rx.try_recv().is_err() {
-            app.challenge.empty = true;
-        }
 
         loop {
             // Poll pour un challenge produit par le core (non bloquant).
             if app.challenge.waiting {
                 if let Ok(challenge) = self.challenge_rx.try_recv() {
-                    app.challenge
-                        .set_challenge(challenge.id, challenge.word, challenge.context);
+                    app.challenge.set_challenge(challenge.id, challenge.word, challenge.context, challenge.empty);
+                    // needs_first_challenge reste true jusqu'au premier ajout de mot via ReloadChallenge
                 }
             }
 
@@ -730,13 +848,20 @@ impl CoreHandle {
                 }
             }
 
+            // Keep the word count shown in Character / Stats in sync with the core.
+            let word_count = self.snapshot_rx.borrow().word_count;
+            app.character.known_words = word_count;
+            app.stats.word_count = word_count;
+
             terminal
                 .draw(|f| ui(f, &app))
                 .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
 
             if crossterm::event::poll(Duration::from_millis(100))? {
                 if let Event::Key(key) = crossterm::event::read()? {
-                    app.handle_key(key, &self);
+                    if key.kind == KeyEventKind::Press {
+                        app.handle_key(key, &self);
+                    }
                 }
             }
 
@@ -749,209 +874,369 @@ impl CoreHandle {
     }
 }
 
-// --- Palette douce ("fondue dans le terminal") -----------------------------
+// --- Theme -----------------------------------------------------------------
 
-const BG_COLOR: Color = Color::Reset;
-const TEXT_COLOR: Color = Color::Reset;
-const ACTIVE_BG: Color = Color::DarkGray;
-const ACTIVE_FG: Color = Color::White;
-const HINT_COLOR: Color = Color::DarkGray;
+const ACCENT: Color = Color::Rgb(137, 180, 250);
+const ACCENT_SOFT: Color = Color::Rgb(180, 200, 250);
+const MUTED: Color = Color::Rgb(120, 126, 150);
+const BORDER: Color = Color::Rgb(65, 72, 104);
+const SURFACE: Color = Color::Rgb(36, 40, 59);
+const DARK: Color = Color::Rgb(17, 17, 27);
+const SUCCESS: Color = Color::Rgb(166, 227, 161);
+const ERROR: Color = Color::Rgb(243, 139, 168);
+
+fn panel_block(title: impl Into<String>, active: bool) -> Block<'static> {
+    let title = format!(" {} ", title.into());
+    Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(if active { ACCENT } else { BORDER }))
+        .title(Line::from(Span::styled(
+            title,
+            Style::default()
+                .fg(if active { ACCENT } else { MUTED })
+                .add_modifier(Modifier::BOLD),
+        )))
+        .padding(Padding::new(1, 1, 0, 0))
+}
 
 fn ui(f: &mut Frame, app: &App) {
+    let area = f.area();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1), // titre discret
-            Constraint::Min(0),    // grille 2x2
-            Constraint::Length(1), // barre d'aide en bas
+            Constraint::Length(1),
+            Constraint::Min(0),
+            Constraint::Length(1),
         ])
-        .split(f.area());
+        .split(area);
 
-    // Titre discret (pas de bordure, pas de couleur flashy).
-    let title = Paragraph::new("Worden — add a word / challenge")
-        .style(Style::default().fg(HINT_COLOR).bg(BG_COLOR));
-    f.render_widget(title, chunks[0]);
+    render_header(f, chunks[0]);
 
-    // Grille 2x2 : deux rangées, deux colonnes.
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(chunks[1]);
+    if chunks[1].width >= 68 {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(22), Constraint::Min(0)])
+            .split(chunks[1]);
+        render_sidebar(f, cols[0], app);
+        render_pane(f, cols[1], app);
+    } else {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(0)])
+            .split(chunks[1]);
+        render_top_tabs(f, rows[0], app);
+        render_pane(f, rows[1], app);
+    }
 
-    let top_row = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(rows[0]);
+    render_footer(f, chunks[2], app);
 
-    let bottom_row = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(rows[1]);
-
-    let add_word_active = app.active_zone == Zone::AddWord;
-    let challenge_active = app.active_zone == Zone::Challenge;
-    let character_active = app.active_zone == Zone::Character;
-    let stats_active = app.active_zone == Zone::Stats;
-
-    render_add_word(f, top_row[0], &app.add_word, add_word_active);
-    render_challenge(
-        f,
-        top_row[1],
-        &app.challenge,
-        challenge_active,
-        &app.current_challenge_kind,
-    );
-    render_character(f, bottom_row[0], &app.character, character_active);
-    render_stats(f, bottom_row[1], &app.stats, stats_active);
-
-    // Barre d'aide en bas (discrète, sans bordure).
-    let bottom_text = match app.active_zone {
-        Zone::AddWord => {
-            let status_text = match &app.add_word.status {
-                Some(Status::Info(msg)) => format!(" | {}", msg),
-                Some(Status::Error(msg)) => format!(" | {}", msg),
-                None => String::new(),
-            };
-            format!("Tab: next zone | Shift+Tab: previous zone | Up/Down: navigate | Enter: submit | q: quit{}", status_text)
-        }
-        Zone::Challenge => {
-            format!(
-                "Tab: next zone | Shift+Tab: previous zone | Up/Down: kind | Left/Right: new challenge | q: quit (current: {})",
-                app.current_challenge_kind.label()
-            )
-        }
-        Zone::Character => "Tab: next zone | Shift+Tab: previous zone | q: quit".to_string(),
-        Zone::Stats => "Tab: next zone | Shift+Tab: previous zone | q: quit".to_string(),
-    };
-    let bottom = Paragraph::new(bottom_text)
-        .style(Style::default().fg(HINT_COLOR).bg(BG_COLOR))
-        .block(Block::default().borders(Borders::NONE));
-    f.render_widget(bottom, chunks[2]);
+    if app.show_help {
+        render_help(f, area);
+    }
 }
 
-fn render_add_word(f: &mut Frame, area: Rect, form: &AddWordState, active: bool) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(if active {
-            " Add a word (active) "
-        } else {
-            " Add a word "
-        })
-        .border_style(if active {
-            Style::default().fg(ACTIVE_FG).bg(ACTIVE_BG)
-        } else {
-            Style::default().fg(HINT_COLOR)
-        })
-        .padding(1.into());
-    f.render_widget(block.clone(), area);
-    let inner = block.inner(area);
+fn render_header(f: &mut Frame, area: Rect) {
+    let line = Line::from(vec![
+        Span::styled(
+            "  W O R D E N",
+            Style::default()
+                .fg(ACCENT)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("   vocabulary trainer", Style::default().fg(MUTED)),
+    ]);
+    f.render_widget(Paragraph::new(line), area);
+}
 
-    let chunks = Layout::default()
+fn render_sidebar(f: &mut Frame, area: Rect, app: &App) {
+    let block = panel_block("Menu", app.sidebar_focused);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(0), Constraint::Length(3)])
+        .split(inner);
+
+    let mut lines: Vec<Line> = vec![
+        Line::from(Span::styled(
+            " SECTIONS",
+            Style::default()
+                .fg(MUTED)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+    ];
+
+    for (i, zone) in Zone::all().iter().enumerate() {
+        let selected = *zone == app.active_zone;
+        let style = if selected && app.sidebar_focused {
+            Style::default()
+                .fg(DARK)
+                .bg(ACCENT)
+                .add_modifier(Modifier::BOLD)
+        } else if selected {
+            Style::default()
+                .fg(ACCENT)
+                .bg(SURFACE)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(MUTED)
+        };
+        let marker = if selected { "▌" } else { " " };
+        lines.push(Line::from(Span::styled(
+            format!("{} {}  {}", marker, i + 1, zone.label()),
+            style,
+        )));
+        lines.push(Line::from(""));
+    }
+    f.render_widget(Paragraph::new(lines), rows[0]);
+
+    let status = if app.sidebar_focused {
+        "● menu focused"
+    } else {
+        "○ Esc for menu"
+    };
+    let hint = vec![
+        Line::from(Span::styled(
+            status,
+            Style::default().fg(if app.sidebar_focused { ACCENT } else { MUTED }),
+        )),
+        Line::from(""),
+        Line::from(Span::styled("Enter: open", Style::default().fg(MUTED))),
+    ];
+    f.render_widget(Paragraph::new(hint), rows[1]);
+}
+
+fn render_top_tabs(f: &mut Frame, area: Rect, app: &App) {
+    let mut spans = vec![Span::raw(" ")];
+    for (i, zone) in Zone::all().iter().enumerate() {
+        let selected = *zone == app.active_zone;
+        let style = if selected {
+            Style::default()
+                .fg(DARK)
+                .bg(ACCENT)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(MUTED)
+        };
+        spans.push(Span::styled(format!(" {} {} ", i + 1, zone.label()), style));
+        spans.push(Span::raw(" "));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn render_pane(f: &mut Frame, area: Rect, app: &App) {
+    let active = !app.sidebar_focused;
+    match app.active_zone {
+        Zone::AddWord => render_add_word(f, area, &app.add_word, active),
+        Zone::Challenge => render_challenge(
+            f,
+            area,
+            &app.challenge,
+            active,
+            &app.current_challenge_kind,
+        ),
+        Zone::Character => render_character(f, area, &app.character, active),
+        Zone::Stats => render_stats(f, area, &app.stats, active),
+    }
+}
+
+fn render_footer(f: &mut Frame, area: Rect, app: &App) {
+    let hints: Vec<(&str, &str)> = if app.sidebar_focused {
+        vec![
+            ("↑↓", "select"),
+            ("Enter", "open"),
+            ("1–4", "jump"),
+            ("q", "quit"),
+            ("F1", "help"),
+        ]
+    } else {
+        match app.active_zone {
+            Zone::AddWord => vec![
+                ("↑↓", "field"),
+                ("←→", "change"),
+                ("Enter", "confirm"),
+                ("Tab", "section"),
+                ("Esc", "menu"),
+            ],
+            Zone::Challenge => vec![
+                ("Enter", "send"),
+                ("↑↓", "kind"),
+                ("←→", "new"),
+                ("Tab", "section"),
+                ("Esc", "menu"),
+            ],
+            Zone::Character | Zone::Stats => vec![
+                ("Tab", "section"),
+                ("Esc", "menu"),
+                ("q", "quit"),
+                ("?", "help"),
+            ],
+        }
+    };
+
+    let mut spans = vec![Span::raw("  ")];
+    for (i, (key, desc)) in hints.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled("  ·  ", Style::default().fg(BORDER)));
+        }
+        spans.push(Span::styled(
+            *key,
+            Style::default()
+                .fg(ACCENT)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(
+            format!(" {}", desc),
+            Style::default().fg(MUTED),
+        ));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+// --- Add word ---------------------------------------------------------------
+
+fn render_add_word(f: &mut Frame, area: Rect, form: &AddWordState, active: bool) {
+    let block = panel_block("Add a word", active);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1), // Word
             Constraint::Length(1), // Translation
             Constraint::Length(1), // Spacer
             Constraint::Length(1), // Type
-            Constraint::Length(1), // Spacer
             Constraint::Length(1), // Dynamic 1
             Constraint::Length(1), // Dynamic 2
             Constraint::Length(1), // Spacer
             Constraint::Length(1), // Submit
+            Constraint::Length(1), // Spacer
+            Constraint::Length(1), // Status
         ])
         .split(inner);
 
-    let focused_style = Style::default().bg(ACTIVE_BG).fg(ACTIVE_FG);
-    let normal_style = Style::default().fg(TEXT_COLOR).bg(BG_COLOR);
+    let focus = form.focus;
+    render_form_row(f, rows[0], "Word", &form.word, focus == 0 && active, false);
+    render_form_row(
+        f,
+        rows[1],
+        "Translation",
+        &form.translation,
+        focus == 1 && active,
+        false,
+    );
 
-    let cursor = |focused: bool| if focused { "▶ " } else { "  " };
+    render_form_row(
+        f,
+        rows[3],
+        "Type",
+        form.word_type.label(),
+        focus == 2 && active,
+        true,
+    );
 
-    // Word
-    let word_prefix = cursor(form.focus == 0);
-    let word =
-        Paragraph::new(format!("{}Word: {}", word_prefix, form.word)).style(if form.focus == 0 {
-            focused_style
-        } else {
-            normal_style
-        });
-    f.render_widget(word, chunks[0]);
-
-    // Translation
-    let trans_prefix = cursor(form.focus == 1);
-    let translation = Paragraph::new(format!("{}Translation: {}", trans_prefix, form.translation))
-        .style(if form.focus == 1 {
-            focused_style
-        } else {
-            normal_style
-        });
-    f.render_widget(translation, chunks[1]);
-
-    // Spacer
-    let spacer1 = Paragraph::new("").style(normal_style);
-    f.render_widget(spacer1, chunks[2]);
-
-    // Type
-    let type_prefix = cursor(form.focus == 2);
-    let wtype = Paragraph::new(format!(
-        "{}Type: {} (←/→ to change)",
-        type_prefix,
-        form.word_type.label()
-    ))
-    .style(if form.focus == 2 {
-        focused_style
-    } else {
-        normal_style
-    });
-    f.render_widget(wtype, chunks[3]);
-
-    // Spacer
-    let spacer2 = Paragraph::new("").style(normal_style);
-    f.render_widget(spacer2, chunks[4]);
-
-    // Dynamic field 1
-    let dyn1_prefix = cursor(form.focus == 3);
-    let dyn1 = Paragraph::new(format!(
-        "{}{}: {}",
-        dyn1_prefix,
+    render_form_row(
+        f,
+        rows[4],
         form.dynamic_label_1(),
-        form.dynamic_value_1()
-    ))
-    .style(if form.focus == 3 {
-        focused_style
-    } else {
-        normal_style
-    });
-    f.render_widget(dyn1, chunks[5]);
-
-    // Dynamic field 2
-    let dyn2_prefix = cursor(form.focus == 4);
-    let dyn2 = Paragraph::new(format!(
-        "{}{}: {}",
-        dyn2_prefix,
+        &form.dynamic_value_1(),
+        focus == 3 && active,
+        !is_dynamic_text_1(form),
+    );
+    render_form_row(
+        f,
+        rows[5],
         form.dynamic_label_2(),
-        form.dynamic_value_2()
-    ))
-    .style(if form.focus == 4 {
-        focused_style
-    } else {
-        normal_style
-    });
-    f.render_widget(dyn2, chunks[6]);
+        &form.dynamic_value_2(),
+        focus == 4 && active,
+        !is_dynamic_text_2(form),
+    );
 
-    // Spacer
-    let spacer3 = Paragraph::new("").style(normal_style);
-    f.render_widget(spacer3, chunks[7]);
-
-    // Submit
-    let submit_prefix = cursor(form.focus == 5);
-    let submit_style = if form.focus == 5 {
-        focused_style
+    let submit_focused = focus == form.total_fields() - 1 && active;
+    let submit_style = if submit_focused {
+        Style::default()
+            .fg(DARK)
+            .bg(ACCENT)
+            .add_modifier(Modifier::BOLD)
     } else {
-        normal_style
+        Style::default().fg(ACCENT).bg(SURFACE)
     };
-    let submit = Paragraph::new(format!("{}Submit (Enter)", submit_prefix)).style(submit_style);
-    f.render_widget(submit, chunks[8]);
+    let submit = Line::from(vec![
+        Span::styled(if submit_focused { "▸ " } else { "  " }, submit_style),
+        Span::styled(" Submit word (Enter) ", submit_style),
+    ]);
+    f.render_widget(Paragraph::new(submit), rows[7]);
+
+    let status_line = match &form.status {
+        Some(Status::Info(msg)) => Line::from(Span::styled(
+            format!("  ✓ {}", msg),
+            Style::default().fg(SUCCESS),
+        )),
+        Some(Status::Error(msg)) => Line::from(Span::styled(
+            format!("  ✗ {}", msg),
+            Style::default().fg(ERROR),
+        )),
+        None => Line::from(""),
+    };
+    f.render_widget(Paragraph::new(status_line), rows[9]);
 }
+
+fn render_form_row(
+    f: &mut Frame,
+    area: Rect,
+    label: &str,
+    value: &str,
+    focused: bool,
+    selector: bool,
+) {
+    let bg = if focused { SURFACE } else { Color::Reset };
+    let marker_style = Style::default()
+        .fg(if focused { ACCENT } else { MUTED })
+        .bg(bg);
+    let label_style = Style::default()
+        .fg(if focused { ACCENT_SOFT } else { MUTED })
+        .bg(bg);
+
+    let mut spans = vec![
+        Span::styled(if focused { "▸ " } else { "  " }, marker_style),
+        Span::styled(format!("{:<15}", label), label_style),
+    ];
+
+    if selector {
+        let arrow_style = Style::default()
+            .fg(if focused { ACCENT } else { BORDER })
+            .bg(bg);
+        let value_style = Style::default()
+            .fg(if focused { ACCENT } else { Color::Reset })
+            .bg(bg)
+            .add_modifier(if focused {
+                Modifier::BOLD
+            } else {
+                Modifier::empty()
+            });
+        spans.push(Span::styled("‹ ", arrow_style));
+        spans.push(Span::styled(value.to_string(), value_style));
+        spans.push(Span::styled(" ›", arrow_style));
+    } else if focused {
+        spans.push(Span::styled(
+            format!("{}█", value),
+            Style::default().fg(Color::Reset).bg(bg),
+        ));
+    } else {
+        spans.push(Span::styled(
+            value.to_string(),
+            Style::default().fg(Color::Reset).bg(bg),
+        ));
+    }
+
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+// --- Challenge --------------------------------------------------------------
 
 fn render_challenge(
     f: &mut Frame,
@@ -960,186 +1245,360 @@ fn render_challenge(
     active: bool,
     current_kind: &ChallengeKind,
 ) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(if active {
-            format!(" Challenge — {} (active) ", current_kind.label())
-        } else {
-            format!(" Challenge — {} ", current_kind.label())
-        })
-        .border_style(if active {
-            Style::default().fg(ACTIVE_FG).bg(ACTIVE_BG)
-        } else {
-            Style::default().fg(HINT_COLOR)
-        })
-        .padding(1.into());
-    f.render_widget(block.clone(), area);
+    let block = panel_block(format!("Challenge · {}", current_kind.label()), active);
     let inner = block.inner(area);
+    f.render_widget(block, area);
 
-    let chunks = Layout::default()
+    let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
-            Constraint::Length(3),
-            Constraint::Length(3),
-            Constraint::Length(3),
-            Constraint::Length(3),
+            Constraint::Length(1), // Kind selector
+            Constraint::Length(1), // Spacer
+            Constraint::Length(2), // Context
+            Constraint::Length(1), // Spacer
+            Constraint::Length(3), // Prompt card
+            Constraint::Length(1), // Spacer
+            Constraint::Length(3), // Answer box
+            Constraint::Length(1), // Feedback
+            Constraint::Min(0),
         ])
         .split(inner);
 
-    let normal_style = Style::default().fg(TEXT_COLOR).bg(BG_COLOR);
+    let kind_line = Line::from(vec![
+        Span::styled("Kind  ", Style::default().fg(MUTED)),
+        Span::styled(
+            format!("‹ {} ›", current_kind.label()),
+            Style::default()
+                .fg(if active { ACCENT } else { MUTED })
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("   ↑/↓ change", Style::default().fg(MUTED)),
+    ]);
+    f.render_widget(Paragraph::new(kind_line), rows[0]);
 
-    // Titre de la zone défi.
-    let title_para = Paragraph::new(chall.context.as_str())
-        .style(normal_style)
-        .block(Block::default().borders(Borders::NONE));
-    f.render_widget(title_para, chunks[0]);
+    let context = Paragraph::new(chall.context.as_str())
+        .style(Style::default().fg(MUTED))
+        .wrap(Wrap { trim: true });
+    f.render_widget(context, rows[2]);
 
-    // Contenu du défi.
-    let content = if chall.empty {
-        "No words available.\nAdd a word on the left to enable challenges."
+    let prompt_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BORDER))
+        .padding(Padding::horizontal(1));
+    let prompt_inner = prompt_block.inner(rows[4]);
+    f.render_widget(prompt_block, rows[4]);
+
+    let prompt_line = if chall.empty {
+        Line::from(Span::styled(
+            "No words yet — add a word to unlock challenges.",
+            Style::default().fg(MUTED),
+        ))
     } else if chall.waiting {
-        "Request sent to core. Waiting for a challenge..."
+        Line::from(Span::styled(
+            "Waiting for a challenge…",
+            Style::default().fg(MUTED),
+        ))
     } else {
-        &format!("Word: {}", chall.word)
+        Line::from(Span::styled(
+            format!("  {}  ", chall.word),
+            Style::default()
+                .fg(ACCENT)
+                .add_modifier(Modifier::BOLD),
+        ))
     };
-    let content_para = Paragraph::new(content)
-        .style(normal_style)
-        .block(Block::default().borders(Borders::NONE));
-    f.render_widget(content_para, chunks[1]);
+    let prompt = Paragraph::new(prompt_line).alignment(Alignment::Center);
+    f.render_widget(prompt, prompt_inner);
 
-    // Champ de saisie de la réponse.
-    let input_style = if active {
-        Style::default().bg(ACTIVE_BG).fg(ACTIVE_FG)
+    let answer_border = if !active {
+        BORDER
+    } else if chall.validation == Some(true) {
+        SUCCESS
+    } else if chall.validation == Some(false) {
+        ERROR
     } else {
-        normal_style
+        ACCENT
     };
-    let input_para = Paragraph::new(format!("Your answer: {}", chall.user_input))
-        .style(input_style)
-        .block(Block::default().borders(Borders::NONE));
+    let answer_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(answer_border))
+        .title(Line::from(Span::styled(
+            " Your answer ",
+            Style::default().fg(MUTED),
+        )))
+        .padding(Padding::horizontal(1));
+    let answer_inner = answer_block.inner(rows[6]);
+    f.render_widget(answer_block, rows[6]);
 
-    if !chall.empty {
-        f.render_widget(input_para, chunks[2]);
-    }
-
-    // Feedback de validation.
-    let feedback = if chall.empty || chall.waiting {
-        String::new()
-    } else if let Some(ok) = chall.validation {
-        if ok {
-            "Correct !".to_string()
-        } else {
-            "Incorrect.".to_string()
+    if chall.received && !chall.empty {
+        let mut spans = vec![Span::styled(
+            chall.user_input.clone(),
+            Style::default().fg(Color::Reset),
+        )];
+        if active {
+            spans.push(Span::styled(
+                "█",
+                Style::default()
+                    .fg(ACCENT)
+                    .add_modifier(Modifier::BOLD),
+            ));
         }
-    } else {
-        "".to_string()
-    };
-    if !feedback.is_empty() {
-        let feedback_style = if chall.validation == Some(true) {
-            Style::default().fg(Color::Green).bg(BG_COLOR)
-        } else if chall.validation == Some(false) {
-            Style::default().fg(Color::Red).bg(BG_COLOR)
-        } else {
-            Style::default().fg(HINT_COLOR).bg(BG_COLOR)
-        };
-        let feedback_para = Paragraph::new(feedback)
-            .style(feedback_style)
-            .block(Block::default().borders(Borders::NONE));
-        f.render_widget(feedback_para, chunks[3]);
-    } else {
-        let empty_para = Paragraph::new("")
-            .style(normal_style)
-            .block(Block::default().borders(Borders::NONE));
-        f.render_widget(empty_para, chunks[3]);
+        f.render_widget(Paragraph::new(Line::from(spans)), answer_inner);
     }
 
-    // Astuce.
-    let hint = Paragraph::new("Type your answer | Enter: send | Left / Right: new challenge")
-        .style(Style::default().fg(HINT_COLOR).bg(BG_COLOR))
-        .block(Block::default().borders(Borders::NONE));
-    f.render_widget(hint, chunks[4]);
+    let feedback = match chall.validation {
+        Some(true) => Line::from(vec![
+            Span::styled(
+                "✓ Correct!",
+                Style::default()
+                    .fg(SUCCESS)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "   ←/→ for the next challenge",
+                Style::default().fg(MUTED),
+            ),
+        ]),
+        Some(false) => Line::from(vec![
+            Span::styled(
+                "✗ Not quite.",
+                Style::default()
+                    .fg(ERROR)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "   Edit your answer or press ←/→ for a new challenge.",
+                Style::default().fg(MUTED),
+            ),
+        ]),
+        None => Line::from(""),
+    };
+    f.render_widget(Paragraph::new(feedback), rows[7]);
 }
+
+// --- Character --------------------------------------------------------------
 
 fn render_character(f: &mut Frame, area: Rect, char_state: &CharacterState, active: bool) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(if active {
-            " Character / known words (active) "
-        } else {
-            " Character / known words "
-        })
-        .border_style(if active {
-            Style::default().fg(ACTIVE_FG).bg(ACTIVE_BG)
-        } else {
-            Style::default().fg(HINT_COLOR)
-        })
-        .padding(1.into());
-    f.render_widget(block.clone(), area);
+    let block = panel_block("Character", active);
     let inner = block.inner(area);
+    f.render_widget(block, area);
 
-    let chunks = Layout::default()
+    let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
+            Constraint::Length(5),
+            Constraint::Length(1),
             Constraint::Min(0),
-            Constraint::Length(3),
         ])
         .split(inner);
 
-    let normal_style = Style::default().fg(TEXT_COLOR).bg(BG_COLOR);
+    render_card(
+        f,
+        rows[0],
+        "KNOWN WORDS",
+        &char_state.known_words.to_string(),
+        ACCENT,
+    );
 
-    // Nombre de mots connus.
-    let count = Paragraph::new(format!("Known words: {}", char_state.known_words))
-        .style(normal_style)
-        .block(Block::default().borders(Borders::NONE));
-    f.render_widget(count, chunks[0]);
+    let preview_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BORDER))
+        .title(Line::from(Span::styled(
+            " Preview ",
+            Style::default().fg(MUTED),
+        )))
+        .padding(Padding::horizontal(1));
+    let preview_inner = preview_block.inner(rows[2]);
+    f.render_widget(preview_block, rows[2]);
 
-    // Emplacement réservé pour un personnage à animer plus tard.
-    let placeholder = Paragraph::new("(Animated character to be added later)")
-        .style(Style::default().fg(HINT_COLOR).bg(BG_COLOR))
-        .block(Block::default().borders(Borders::NONE));
-    f.render_widget(placeholder, chunks[1]);
-
-    // Astuce.
-    let hint = Paragraph::new("Tab: next zone | Shift+Tab: previous zone")
-        .style(Style::default().fg(HINT_COLOR).bg(BG_COLOR))
-        .block(Block::default().borders(Borders::NONE));
-    f.render_widget(hint, chunks[2]);
+    let preview = Paragraph::new(vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            "Your character will appear here.",
+            Style::default().fg(MUTED),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Add words and answer challenges to help it grow.",
+            Style::default().fg(BORDER),
+        )),
+    ])
+    .alignment(Alignment::Center)
+    .wrap(Wrap { trim: true });
+    f.render_widget(preview, preview_inner);
 }
 
-fn render_stats(f: &mut Frame, area: Rect, _stats: &StatsState, active: bool) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(if active {
-            " Stats (active) "
-        } else {
-            " Stats "
-        })
-        .border_style(if active {
-            Style::default().fg(ACTIVE_FG).bg(ACTIVE_BG)
-        } else {
-            Style::default().fg(HINT_COLOR)
-        })
-        .padding(1.into());
-    f.render_widget(block.clone(), area);
-    let inner = block.inner(area);
+// --- Stats ------------------------------------------------------------------
 
-    let chunks = Layout::default()
+fn render_stats(f: &mut Frame, area: Rect, stats: &StatsState, active: bool) {
+    let block = panel_block("Stats", active);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
+            Constraint::Length(5),
+            Constraint::Length(1),
             Constraint::Min(0),
-            Constraint::Length(3),
         ])
         .split(inner);
 
-    let placeholder = Paragraph::new("(Stats to be filled later)")
-        .style(Style::default().fg(HINT_COLOR).bg(BG_COLOR))
-        .block(Block::default().borders(Borders::NONE));
-    f.render_widget(placeholder, chunks[1]);
+    let cards = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Min(10),
+            Constraint::Length(1),
+            Constraint::Min(10),
+        ])
+        .split(rows[0]);
 
-    let hint = Paragraph::new("Tab: next zone | Shift+Tab: previous zone")
-        .style(Style::default().fg(HINT_COLOR).bg(BG_COLOR))
-        .block(Block::default().borders(Borders::NONE));
-    f.render_widget(hint, chunks[2]);
+    render_card(
+        f,
+        cards[0],
+        "VOCABULARY",
+        &format!("{} words", stats.word_count),
+        ACCENT,
+    );
+    render_card(f, cards[2], "CHALLENGES", "—", MUTED);
+
+    let placeholder_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BORDER))
+        .title(Line::from(Span::styled(
+            " More stats ",
+            Style::default().fg(MUTED),
+        )))
+        .padding(Padding::horizontal(1));
+    let placeholder_inner = placeholder_block.inner(rows[2]);
+    f.render_widget(placeholder_block, rows[2]);
+
+    let placeholder = Paragraph::new(vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            "Accuracy, streaks and history will show up here.",
+            Style::default().fg(MUTED),
+        )),
+    ])
+    .alignment(Alignment::Center)
+    .wrap(Wrap { trim: true });
+    f.render_widget(placeholder, placeholder_inner);
+}
+
+fn render_card(
+    f: &mut Frame,
+    area: Rect,
+    label: &str,
+    value: &str,
+    value_color: Color,
+) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BORDER))
+        .padding(Padding::new(2, 2, 0, 0));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let lines = vec![
+        Line::from(Span::styled(
+            label,
+            Style::default()
+                .fg(MUTED)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            value.to_string(),
+            Style::default()
+                .fg(value_color)
+                .add_modifier(Modifier::BOLD),
+        )),
+    ];
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+// --- Help overlay -----------------------------------------------------------
+
+fn render_help(f: &mut Frame, area: Rect) {
+    if area.width < 20 || area.height < 8 {
+        return;
+    }
+    let width = 64.min(area.width.saturating_sub(4));
+    let height = 23.min(area.height.saturating_sub(2));
+    let popup = Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    };
+    f.render_widget(Clear, popup);
+
+    let lines = vec![
+        help_line("Tab / Shift+Tab", "Next / previous section"),
+        help_line("Esc", "Focus the sidebar"),
+        help_line("↑↓ / ←→", "Move inside the sidebar"),
+        help_line("Enter", "Open the selected section"),
+        help_line("1 – 4", "Jump directly to a section (sidebar)"),
+        help_line("q", "Quit from sidebar / Character / Stats"),
+        Line::from(""),
+        Line::from(Span::styled(
+            "ADD WORD",
+            Style::default()
+                .fg(ACCENT)
+                .add_modifier(Modifier::BOLD),
+        )),
+        help_line("↑ / ↓", "Move between fields"),
+        help_line("← / →", "Change a selector"),
+        help_line("Enter", "Confirm selector / submit"),
+        Line::from(""),
+        Line::from(Span::styled(
+            "CHALLENGE",
+            Style::default()
+                .fg(ACCENT)
+                .add_modifier(Modifier::BOLD),
+        )),
+        help_line("Enter", "Send answer"),
+        help_line("↑ / ↓", "Change challenge kind"),
+        help_line("← / →", "New challenge"),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Ctrl+C always quits · F1 opens this help",
+            Style::default().fg(MUTED),
+        )),
+    ];
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(ACCENT))
+        .title(Line::from(Span::styled(
+            " Keyboard shortcuts ",
+            Style::default()
+                .fg(ACCENT)
+                .add_modifier(Modifier::BOLD),
+        )))
+        .padding(Padding::uniform(1));
+
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        popup,
+    );
+}
+
+fn help_line(key: &str, description: &str) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(
+            format!("  {:<18}", key),
+            Style::default()
+                .fg(ACCENT)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(description.to_string(), Style::default().fg(Color::Reset)),
+    ])
 }

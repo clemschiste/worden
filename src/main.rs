@@ -20,8 +20,13 @@ async fn main() -> anyhow::Result<()> {
     let config = get_config()?;
     let db_core = db_connect(&config.database.database_path).await?;
 
+    let word_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM words")
+        .fetch_one(&db_core)
+        .await
+        .unwrap_or(0);
+
     let initial_snapshot = Snapshot {
-        word_count: 0,
+        word_count: word_count.max(0) as u32,
     };
 
     let (command_tx, command_rx) = mpsc::channel::<CoreCommand>(10);

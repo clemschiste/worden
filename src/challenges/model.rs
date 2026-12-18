@@ -16,6 +16,7 @@ pub struct Challenge {
     pub id: Uuid,
     pub context: String,
     pub word: String,
+    pub empty: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -25,7 +26,7 @@ pub struct Pair {
 }
 
 impl Pair {
-    pub async fn from_request(request: ChallengeRequest, db: &SqlitePool) -> Result<Self, ChallengeError> {
+    pub async fn from_request(request: &ChallengeRequest, db: &SqlitePool) -> Result<Self, ChallengeError> {
         match request.kind {
             ChallengeKind::PastParticipate => {
                 match sql_fetch_verb_pp_pair(db).await {

@@ -37,12 +37,14 @@ impl Core {
         match command {
 
           // Insertion of a new word
-            CoreCommand::Entry { entry } => 
+            CoreCommand::Entry { entry } => {
                 match entry.params {
                     WordParams::Noun { params } => insert_noun(db, entry.word, entry.translation, params).await.map_err(|e| AppError::Database(format!("{:?}", e)))?,
                     WordParams::Verb { params } => insert_verb(db, entry.word, entry.translation, params).await.map_err(|e| AppError::Database(format!("{:?}", e)))?,
                     WordParams::Adjective { params } => insert_adjective(db, entry.word, entry.translation, params).await.map_err(|e| AppError::Database(format!("{:?}", e)))?,
-                },
+                }
+                self.snapshot_tx.send_modify(|snapshot| snapshot.word_count += 1);
+            }
 
           // Challenges
             CoreCommand::ChallengeRequest { request } => {
@@ -51,12 +53,19 @@ impl Core {
                   ChallengeKind::Translate => "Find the translation for the following word.".to_string(),
                 };
 
-                let pair = Pair::from_request(request, db).await.map_err(|e| AppError::Database(format!("{:?}", e)))?;
+                match Pair::from_request(&request, db).await {
+                  Ok(pair) => {
+                    let challenge = Challenge { id: Uuid::new_v4(), context, word: pair.word, empty: false };
 
-                let challenge = Challenge { id: Uuid::new_v4(), context, word: pair.word };
-
-                self.challenge_book.insert(challenge.id, pair.response);
-                self.challenge_tx.send(challenge).await.map_err(|_| AppError::ChannelClosed)?;
+                    self.challenge_book.insert(challenge.id, pair.response);
+                    self.challenge_tx.send(challenge).await.map_err(|_| AppError::ChannelClosed)?;
+                  },
+                  Err(_) => {
+                    // DB empty or insufficient: send an empty challenge so the TUI can show the right message.
+                    let challenge = Challenge { id: Uuid::nil(), context, word: String::new(), empty: true };
+                    self.challenge_tx.send(challenge).await.map_err(|_| AppError::ChannelClosed)?;
+                  },
+                }
             },
           
           // Response
