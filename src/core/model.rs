@@ -4,7 +4,7 @@ use sqlx::SqlitePool;
 use tokio::sync::{mpsc::{Receiver, Sender}, oneshot, watch};
 use uuid::Uuid;
 
-use crate::{challenges::model::{Challenge, ChallengeKind, ChallengeRequest, Pair}, core::error::AppError, words::model::{WordParams, WordPost}};
+use crate::{challenges::model::{Challenge, ChallengeKind, ChallengeRequest, Pair}, core::error::AppError, words::{model::WordPost, progression::service::update_word_progression}};
 use crate::words::create::service::*;
 
 pub struct Core {
@@ -12,7 +12,7 @@ pub struct Core {
     pub snapshot_tx: watch::Sender<Snapshot>,
     pub challenge_tx: Sender<Challenge>,
     pub error_tx: Sender<AppError>,
-    pub challenge_book: HashMap<Uuid, String>,
+    pub challenge_book: HashMap<Uuid, Pair>,
 }
 
 pub struct CoreHandle {
@@ -38,12 +38,8 @@ impl Core {
 
           // Insertion of a new word
             CoreCommand::Entry { entry } => {
-                match entry.params {
-                    WordParams::Noun { params } => insert_noun(db, entry.word, entry.translation, params).await.map_err(|e| AppError::Database(format!("{:?}", e)))?,
-                    WordParams::Verb { params } => insert_verb(db, entry.word, entry.translation, params).await.map_err(|e| AppError::Database(format!("{:?}", e)))?,
-                    WordParams::Adjective { params } => insert_adjective(db, entry.word, entry.translation, params).await.map_err(|e| AppError::Database(format!("{:?}", e)))?,
-                }
-                self.snapshot_tx.send_modify(|snapshot| snapshot.word_count += 1);
+              insert_word(db, entry.word, entry.translation, entry.params).await?;
+              self.snapshot_tx.send_modify(|snapshot| snapshot.word_count += 1);
             }
 
           // Challenges
@@ -55,15 +51,15 @@ impl Core {
 
                 match Pair::from_request(&request, db).await {
                   Ok(pair) => {
-                    let challenge = Challenge { id: Uuid::new_v4(), context, word: pair.word, empty: false };
+                    let challenge = Challenge { id: Uuid::new_v4(), context, word: pair.word.clone(), empty: false };
 
-                    self.challenge_book.insert(challenge.id, pair.response);
-                    self.challenge_tx.send(challenge).await.map_err(|_| AppError::ChannelClosed)?;
+                    self.challenge_book.insert(challenge.id, pair);
+                    self.challenge_tx.send(challenge).await.map_err(|_| AppError::ChannelSend)?;
                   },
                   Err(_) => {
                     // DB empty or insufficient: send an empty challenge so the TUI can show the right message.
                     let challenge = Challenge { id: Uuid::nil(), context, word: String::new(), empty: true };
-                    self.challenge_tx.send(challenge).await.map_err(|_| AppError::ChannelClosed)?;
+                    self.challenge_tx.send(challenge).await.map_err(|_| AppError::ChannelSend)?;
                   },
                 }
             },
@@ -72,10 +68,13 @@ impl Core {
             CoreCommand::ChallengeResponse { id, response, oneshot } => {
               // dbg!(&response);
               if let Some(truth) = self.challenge_book.get(&id)  {
-                if response == *truth {
+                if response == *truth.response {
                   oneshot.send(true).unwrap();
+                  self.update_word_progress(db, &id, true).await?; // avoid unwrap
+                  
                 } else {
-                  oneshot.send(false).unwrap()
+                  oneshot.send(false).unwrap();
+                  self.update_word_progress(db, &id, false).await?;
                 }
               } else {
                 eprintln!("challenge not found");
@@ -83,6 +82,17 @@ impl Core {
             },
         };
 
+        Ok(())
+    }
+
+    pub async fn update_word_progress(&mut self, db: &SqlitePool, challenge_id: &Uuid, success: bool) -> Result<(), AppError> {
+      if let Some(pair) = self.challenge_book.remove(challenge_id) {
+        update_word_progression(db, pair.word, success).await?;
+        
+      } else {
+        return Err(AppError::Challenge)
+      }
+      
         Ok(())
     }
 }

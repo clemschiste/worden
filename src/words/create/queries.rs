@@ -1,15 +1,16 @@
 use sqlx::SqlitePool;
-use crate::words::model::{Adjective, Gender, Noun, Verb};
+use crate::words::model::{Gender, WordParams};
 
-pub async fn sql_insert_noun(
+pub async fn sql_insert_word(
   db: &SqlitePool,
   word: String,
   translation: String,
-  noun: Noun
+  word_params: WordParams
 ) -> sqlx::Result<()> {
 
   let mut tx = db.begin().await?;
 
+  // words table
   let word_id: i64 = sqlx::query_scalar(
     r#"
       INSERT INTO words (word, translation)
@@ -22,97 +23,66 @@ pub async fn sql_insert_noun(
   .fetch_one(&mut *tx)
   .await?;
 
-  let gender = match noun.gender {
-    Gender::Het => "het",
-    Gender::De => "de"
-  };
-
+  // word_progress table
   sqlx::query(
     r#"
-      INSERT INTO nouns (word_id, gender, plural)
-      VALUES (?, ?, ?)
+      INSERT INTO word_progress (word_id)
+      VALUES (?)
     "#
   )
   .bind(word_id)
-  .bind(gender)
-  .bind(noun.plural)
   .execute(&mut *tx)
   .await?;
 
-  tx.commit().await?;
+  // verb, adj or noun table
+  match word_params {
+    WordParams::Noun { params } => {
+      let gender = match params.gender {
+        Gender::Het => "het",
+        Gender::De => "de"
+      };
 
-  Ok(())
-}
+      sqlx::query(
+        r#"
+          INSERT INTO nouns (word_id, gender, plural)
+          VALUES (?, ?, ?)
+        "#
+      )
+      .bind(word_id)
+      .bind(gender)
+      .bind(params.plural)
+      .execute(&mut *tx)
+      .await?;
+    },
 
-pub async fn sql_insert_verb(
-  db: &SqlitePool,
-  word: String,
-  translation: String,
-  verb: Verb
-) -> sqlx::Result<()> {
+    WordParams::Adjective { params } => {
+      sqlx::query(
+        r#"
+          INSERT INTO adjectives (word_id, comparative, superlative)
+          VALUES (?, ?, ?)
+        "#
+      )
+      .bind(word_id)
+      .bind(params.comparative)
+      .bind(params.superlative)
+      .execute(&mut *tx)
+      .await?;
+      
+    },
 
-  let mut tx = db.begin().await?;
-
-  let word_id: i64 = sqlx::query_scalar(
-    r#"
-      INSERT INTO words (word, translation)
-      VALUES (?, ?)
-      RETURNING id
-    "#
-  )
-  .bind(word)
-  .bind(translation)
-  .fetch_one(&mut *tx)
-  .await?;
-
-  sqlx::query(
-    r#"
-      INSERT INTO verbs (word_id, past_participle)
-      VALUES (?, ?)
-    "#
-  )
-  .bind(word_id)
-  .bind(verb.past_participle)
-  .execute(&mut *tx)
-  .await?;
-
-  tx.commit().await?;
-
-  Ok(())
-}
-
-pub async fn sql_insert_adjective(
-  db: &SqlitePool,
-  word: String,
-  translation: String,
-  adjective: Adjective
-) -> sqlx::Result<()> {
-
-  let mut tx = db.begin().await?;
-
-  let word_id: i64 = sqlx::query_scalar(
-    r#"
-      INSERT INTO words (word, translation)
-      VALUES (?, ?)
-      RETURNING id
-    "#
-  )
-  .bind(word)
-  .bind(translation)
-  .fetch_one(&mut *tx)
-  .await?;
-
-  sqlx::query(
-    r#"
-      INSERT INTO adjectives (word_id, comparative, superlative)
-      VALUES (?, ?, ?)
-    "#
-  )
-  .bind(word_id)
-  .bind(adjective.comparative)
-  .bind(adjective.superlative)
-  .execute(&mut *tx)
-  .await?;
+    WordParams::Verb { params } => {
+      sqlx::query(
+        r#"
+          INSERT INTO verbs (word_id, past_participle)
+          VALUES (?, ?)
+        "#
+      )
+      .bind(word_id)
+      .bind(params.past_participle)
+      .execute(&mut *tx)
+      .await?;
+    }
+  }
 
   tx.commit().await?;
 
