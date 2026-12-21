@@ -26,8 +26,8 @@ pub struct Pair {
 }
 
 impl Pair {
-    pub async fn from_request(request: &ChallengeRequest, db: &SqlitePool) -> Result<Self, ChallengeError> {
-        match request.kind {
+    pub async fn from_challenge_kind(challenge_kind: &ChallengeKind, db: &SqlitePool) -> Result<Self, ChallengeError> {
+        match challenge_kind {
             ChallengeKind::PastParticipate => {
                 match sql_fetch_verb_pp_pair(db).await {
                     Ok(opt_pair) => {
@@ -50,6 +50,17 @@ impl Pair {
                     Err(e) => Err(ChallengeError::Database(e.to_string()))
                 }
             },
+            ChallengeKind::Article => {
+                match sql_fetch_noun_article_pair(db).await {
+                    Ok(opt_pair) => {
+                        match opt_pair {
+                            Some(pair) => Ok(pair),
+                            None => Err(ChallengeError::Database("No value available for this challenge.".to_string()))
+                        }
+                    },
+                    Err(e) => Err(ChallengeError::Database(e.to_string()))
+                }
+            },
         }
     }
 }
@@ -58,17 +69,23 @@ impl Pair {
 pub enum ChallengeKind {
     PastParticipate,
     Translate,
+    Article,
 }
 
 impl ChallengeKind {
-    pub fn all() -> [ChallengeKind; 2] {
-        [ChallengeKind::PastParticipate, ChallengeKind::Translate]
+    pub fn all() -> [ChallengeKind; 3] {
+        [
+            ChallengeKind::PastParticipate,
+            ChallengeKind::Translate,
+            ChallengeKind::Article,
+        ]
     }
 
     pub fn label(&self) -> &'static str {
         match self {
             ChallengeKind::PastParticipate => "Past participle",
             ChallengeKind::Translate => "Translate",
+            ChallengeKind::Article => "Article",
         }
     }
 }
@@ -104,6 +121,24 @@ pub async fn sql_fetch_translation_pair(db: &SqlitePool) -> sqlx::Result<Option<
         r#"
             SELECT words.word, words.translation AS response
             FROM words
+            ORDER BY RANDOM()
+            LIMIT 1;
+        "#
+    )
+    .fetch_optional(db)
+    .await?;
+
+    Ok(pair)
+}
+
+pub async fn sql_fetch_noun_article_pair(db: &SqlitePool) -> sqlx::Result<Option<Pair>> {
+    let pair = sqlx::query_as!(
+        Pair,
+        r#"
+            SELECT words.word, nouns.gender AS response
+            FROM nouns
+            INNER JOIN words
+                ON nouns.word_id=words.id
             ORDER BY RANDOM()
             LIMIT 1;
         "#

@@ -47,41 +47,51 @@ impl Core {
                 let context = match &request.kind {
                   ChallengeKind::PastParticipate => "Find the past principle of the following verb".to_string(),
                   ChallengeKind::Translate => "Find the translation for the following word.".to_string(),
+                  ChallengeKind::Article => "Chose the correct article between 'het' and 'de'".to_string(),
                 };
 
-                match Pair::from_request(&request, db).await {
-                  Ok(pair) => {
-                    let challenge = Challenge { id: Uuid::new_v4(), context, word: pair.word.clone(), empty: false };
-
-                    self.challenge_book.insert(challenge.id, pair);
-                    self.challenge_tx.send(challenge).await.map_err(|_| AppError::ChannelSend)?;
-                  },
-                  Err(_) => {
-                    // DB empty or insufficient: send an empty challenge so the TUI can show the right message.
-                    let challenge = Challenge { id: Uuid::nil(), context, word: String::new(), empty: true };
-                    self.challenge_tx.send(challenge).await.map_err(|_| AppError::ChannelSend)?;
-                  },
-                }
+                self.generate_challenge(db, &request.kind, context).await?;
             },
           
           // Response
             CoreCommand::ChallengeResponse { id, response, oneshot } => {
-              // dbg!(&response);
-              if let Some(truth) = self.challenge_book.get(&id)  {
+              if let Some(truth) = self.challenge_book.get(&id) {
                 if response == *truth.response {
-                  oneshot.send(true).unwrap();
-                  self.update_word_progress(db, &id, true).await?; // avoid unwrap
+                  self.update_word_progress(db, &id, true).await?;
+                  let _ = oneshot.send(true);
                   
                 } else {
-                  oneshot.send(false).unwrap();
                   self.update_word_progress(db, &id, false).await?;
+                  let _ = oneshot.send(false);
                 }
+                
               } else {
-                eprintln!("challenge not found");
+                // If emptied generate a new challenge with the current kind
+                // eprintln!("generating new");
+                // self.generate_challenge(db, &challenge_kind, "hop".to_string()).await?;
               }
-            },
-        };
 
+        },
+    }
+        Ok(())
+
+    }
+
+    pub async fn generate_challenge(&mut self, db: &SqlitePool, challenge_kind: &ChallengeKind, context: String) -> Result<(), AppError> {
+      match Pair::from_challenge_kind(challenge_kind, db).await {
+        Ok(pair) => {
+          let challenge = Challenge { id: Uuid::new_v4(), context, word: pair.word.clone(), empty: false };
+
+          self.challenge_book.insert(challenge.id, pair);
+          self.challenge_tx.send(challenge).await.map_err(|_| AppError::ChannelSend)?;
+        },
+        Err(_) => {
+          // DB empty or insufficient: send an empty challenge so the TUI can show the right message.
+          let challenge = Challenge { id: Uuid::nil(), context, word: String::new(), empty: true };
+          self.challenge_tx.send(challenge).await.map_err(|_| AppError::ChannelSend)?;
+        },
+
+      }
         Ok(())
     }
 

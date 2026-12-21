@@ -9,9 +9,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{
-        Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap,
-    },
+    widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap},
     Frame, Terminal,
 };
 
@@ -253,7 +251,6 @@ struct App {
     stats: StatsState,
     active_zone: Zone,
     current_challenge_kind: ChallengeKind,
-    needs_first_challenge: bool,
     should_quit: bool,
     sidebar_focused: bool,
     show_help: bool,
@@ -268,7 +265,6 @@ impl App {
             stats: StatsState::new(),
             active_zone: Zone::AddWord,
             current_challenge_kind: ChallengeKind::all()[1],
-            needs_first_challenge: true,
             should_quit: false,
             sidebar_focused: false,
             show_help: false,
@@ -277,9 +273,7 @@ impl App {
 
     fn handle_key(&mut self, key: KeyEvent, core_handle: &CoreHandle) {
         // Ctrl+C is always safe to quit, even inside text inputs.
-        if key
-            .modifiers
-            .contains(KeyModifiers::CONTROL)
+        if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
         {
             self.should_quit = true;
@@ -344,17 +338,7 @@ impl App {
                     }
                     AppAction::ReloadChallenge => {
                         self.add_word = form;
-                        if self.needs_first_challenge {
-                            self.needs_first_challenge = false;
-                            let (challenge_response_tx, _challenge_response_rx) =
-                                oneshot::channel::<Result<(), AppError>>();
-                            let _ = core_handle.command_tx.try_send(CoreCommand::ChallengeRequest {
-                                request: ChallengeRequest {
-                                    kind: self.current_challenge_kind,
-                                    oneshot: challenge_response_tx,
-                                },
-                            });
-                        }
+                        self.reload_challenge(core_handle, None);
                     }
                     AppAction::None => {
                         self.add_word = form;
@@ -381,6 +365,7 @@ impl App {
                     }
                     AppAction::ReloadChallenge => {
                         self.challenge = chall;
+                        self.reload_challenge(core_handle, None);
                     }
                 }
             }
@@ -431,6 +416,26 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Reset the challenge state and ask the core for a new challenge.
+    /// `feedback` optionally keeps the last validation result visible while waiting.
+    fn reload_challenge(&mut self, core_handle: &CoreHandle, feedback: Option<bool>) {
+        self.challenge.request();
+        self.challenge.validation = feedback;
+        self.send_challenge_request(core_handle);
+    }
+
+    fn send_challenge_request(&self, core_handle: &CoreHandle) {
+        let (response_tx, _response_rx) = oneshot::channel::<Result<(), AppError>>();
+        let _ = core_handle
+            .command_tx
+            .try_send(CoreCommand::ChallengeRequest {
+                request: ChallengeRequest {
+                    kind: self.current_challenge_kind,
+                    oneshot: response_tx,
+                },
+            });
     }
 
     // --- Sidebar navigation -------------------------------------------------
@@ -712,28 +717,13 @@ impl App {
                 self.current_challenge_kind = kinds[(idx + 1) % kinds.len()];
             }
             KeyCode::Left | KeyCode::Right => {
-                if chall.received {
+                if chall.received || chall.waiting {
                     chall.request();
-                    let (core_response_tx, mut core_response_rx) =
-                        oneshot::channel::<Result<(), AppError>>();
-
-                    let _ = core_handle
-                        .command_tx
-                        .try_send(CoreCommand::ChallengeRequest {
-                            request: ChallengeRequest {
-                                kind: self.current_challenge_kind,
-                                oneshot: core_response_tx,
-                            },
-                        });
-
-                    if core_response_rx.try_recv().is_err() {
-                        chall.received = false;
-                        chall.empty = true;
-                    }
+                    self.send_challenge_request(core_handle);
                 }
             }
             KeyCode::Enter => {
-                if chall.received && !chall.empty {
+                if chall.received && !chall.empty && chall.result_rx.is_none() {
                     let (result_tx, result_rx) = oneshot::channel::<bool>();
                     let _ = core_handle
                         .command_tx
@@ -813,21 +803,18 @@ impl CoreHandle {
         let mut app = App::new();
 
         // Demander un challenge dès le démarrage (affiché par défaut).
-        let (core_response_tx, _core_response_rx) = oneshot::channel::<Result<(), AppError>>();
-
-        let _ = self.command_tx.try_send(CoreCommand::ChallengeRequest {
-            request: ChallengeRequest {
-                kind: ChallengeKind::Translate,
-                oneshot: core_response_tx,
-            },
-        });
+        app.reload_challenge(&self, None);
 
         loop {
             // Poll pour un challenge produit par le core (non bloquant).
             if app.challenge.waiting {
                 if let Ok(challenge) = self.challenge_rx.try_recv() {
-                    app.challenge.set_challenge(challenge.id, challenge.word, challenge.context, challenge.empty);
-                    // needs_first_challenge reste true jusqu'au premier ajout de mot via ReloadChallenge
+                    app.challenge.set_challenge(
+                        challenge.id,
+                        challenge.word,
+                        challenge.context,
+                        challenge.empty,
+                    );
                 }
             }
 
@@ -835,7 +822,9 @@ impl CoreHandle {
             if let Some(mut rx) = app.challenge.result_rx.take() {
                 match rx.try_recv() {
                     Ok(result) => {
-                        app.challenge.validation = Some(result);
+                        // The answered challenge is no longer valid: keep the
+                        // feedback briefly and immediately request the next one.
+                        app.reload_challenge(&self, Some(result));
                     }
                     Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
                         // Pas encore de résultat, on remet le receiver pour le prochain tour.
@@ -843,7 +832,7 @@ impl CoreHandle {
                     }
                     Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
                         // Channel fermé, on considère comme échec.
-                        app.challenge.validation = Some(false);
+                        app.reload_challenge(&self, Some(false));
                     }
                 }
             }
@@ -876,9 +865,9 @@ impl CoreHandle {
 
 // --- Theme -----------------------------------------------------------------
 
-const ACCENT: Color = Color::Rgb(137, 180, 250);
-const ACCENT_SOFT: Color = Color::Rgb(180, 200, 250);
-const MUTED: Color = Color::Rgb(120, 126, 150);
+const ACCENT: Color = Color::Rgb(200, 180, 150);
+const ACCENT_SOFT: Color = Color::Rgb(230, 165, 20);
+const MUTED: Color = Color::Rgb(150, 150, 180);
 const BORDER: Color = Color::Rgb(65, 72, 104);
 const SURFACE: Color = Color::Rgb(36, 40, 59);
 const DARK: Color = Color::Rgb(17, 17, 27);
@@ -940,9 +929,7 @@ fn render_header(f: &mut Frame, area: Rect) {
     let line = Line::from(vec![
         Span::styled(
             "  W O R D E N",
-            Style::default()
-                .fg(ACCENT)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
         ),
         Span::styled("   vocabulary trainer", Style::default().fg(MUTED)),
     ]);
@@ -962,9 +949,7 @@ fn render_sidebar(f: &mut Frame, area: Rect, app: &App) {
     let mut lines: Vec<Line> = vec![
         Line::from(Span::styled(
             " SECTIONS",
-            Style::default()
-                .fg(MUTED)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
     ];
@@ -1031,13 +1016,9 @@ fn render_pane(f: &mut Frame, area: Rect, app: &App) {
     let active = !app.sidebar_focused;
     match app.active_zone {
         Zone::AddWord => render_add_word(f, area, &app.add_word, active),
-        Zone::Challenge => render_challenge(
-            f,
-            area,
-            &app.challenge,
-            active,
-            &app.current_challenge_kind,
-        ),
+        Zone::Challenge => {
+            render_challenge(f, area, &app.challenge, active, &app.current_challenge_kind)
+        }
         Zone::Character => render_character(f, area, &app.character, active),
         Zone::Stats => render_stats(f, area, &app.stats, active),
     }
@@ -1084,9 +1065,7 @@ fn render_footer(f: &mut Frame, area: Rect, app: &App) {
         }
         spans.push(Span::styled(
             *key,
-            Style::default()
-                .fg(ACCENT)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
         ));
         spans.push(Span::styled(
             format!(" {}", desc),
@@ -1302,9 +1281,7 @@ fn render_challenge(
     } else {
         Line::from(Span::styled(
             format!("  {}  ", chall.word),
-            Style::default()
-                .fg(ACCENT)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
         ))
     };
     let prompt = Paragraph::new(prompt_line).alignment(Alignment::Center);
@@ -1339,9 +1316,7 @@ fn render_challenge(
         if active {
             spans.push(Span::styled(
                 "█",
-                Style::default()
-                    .fg(ACCENT)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
             ));
         }
         f.render_widget(Paragraph::new(Line::from(spans)), answer_inner);
@@ -1351,26 +1326,16 @@ fn render_challenge(
         Some(true) => Line::from(vec![
             Span::styled(
                 "✓ Correct!",
-                Style::default()
-                    .fg(SUCCESS)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(SUCCESS).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(
-                "   ←/→ for the next challenge",
-                Style::default().fg(MUTED),
-            ),
+            Span::styled("   Loading next challenge…", Style::default().fg(MUTED)),
         ]),
         Some(false) => Line::from(vec![
             Span::styled(
                 "✗ Not quite.",
-                Style::default()
-                    .fg(ERROR)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(ERROR).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(
-                "   Edit your answer or press ←/→ for a new challenge.",
-                Style::default().fg(MUTED),
-            ),
+            Span::styled("   Loading next challenge…", Style::default().fg(MUTED)),
         ]),
         None => Line::from(""),
     };
@@ -1488,13 +1453,7 @@ fn render_stats(f: &mut Frame, area: Rect, stats: &StatsState, active: bool) {
     f.render_widget(placeholder, placeholder_inner);
 }
 
-fn render_card(
-    f: &mut Frame,
-    area: Rect,
-    label: &str,
-    value: &str,
-    value_color: Color,
-) {
+fn render_card(f: &mut Frame, area: Rect, label: &str, value: &str, value_color: Color) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -1506,9 +1465,7 @@ fn render_card(
     let lines = vec![
         Line::from(Span::styled(
             label,
-            Style::default()
-                .fg(MUTED)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
         Line::from(Span::styled(
@@ -1547,9 +1504,7 @@ fn render_help(f: &mut Frame, area: Rect) {
         Line::from(""),
         Line::from(Span::styled(
             "ADD WORD",
-            Style::default()
-                .fg(ACCENT)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
         )),
         help_line("↑ / ↓", "Move between fields"),
         help_line("← / →", "Change a selector"),
@@ -1557,9 +1512,7 @@ fn render_help(f: &mut Frame, area: Rect) {
         Line::from(""),
         Line::from(Span::styled(
             "CHALLENGE",
-            Style::default()
-                .fg(ACCENT)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
         )),
         help_line("Enter", "Send answer"),
         help_line("↑ / ↓", "Change challenge kind"),
@@ -1577,9 +1530,7 @@ fn render_help(f: &mut Frame, area: Rect) {
         .border_style(Style::default().fg(ACCENT))
         .title(Line::from(Span::styled(
             " Keyboard shortcuts ",
-            Style::default()
-                .fg(ACCENT)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
         )))
         .padding(Padding::uniform(1));
 
@@ -1595,9 +1546,7 @@ fn help_line(key: &str, description: &str) -> Line<'static> {
     Line::from(vec![
         Span::styled(
             format!("  {:<18}", key),
-            Style::default()
-                .fg(ACCENT)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
         ),
         Span::styled(description.to_string(), Style::default().fg(Color::Reset)),
     ])
