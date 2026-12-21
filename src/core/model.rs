@@ -25,7 +25,7 @@ pub struct CoreHandle {
 pub enum CoreCommand {
     Entry { entry: WordPost },
     ChallengeRequest { request: ChallengeRequest },
-    ChallengeResponse { id: Uuid, response: String, oneshot: oneshot::Sender<bool> }
+    ChallengeResponse { id: Uuid, response: Option<String>, oneshot: oneshot::Sender<bool> }
 }
 
 pub struct Snapshot {
@@ -55,20 +55,27 @@ impl Core {
           
           // Response
             CoreCommand::ChallengeResponse { id, response, oneshot } => {
-              if let Some(truth) = self.challenge_book.get(&id) {
-                if response == *truth.response {
-                  self.update_word_progress(db, &id, true).await?;
-                  let _ = oneshot.send(true);
+              match response {
+                Some(value) => {
+                  if let Some(truth) = self.challenge_book.get(&id) {
+                    if value == *truth.response {
+                      self.update_word_progress(db, &id, true).await?;
+                      let _ = oneshot.send(true);
                   
-                } else {
-                  self.update_word_progress(db, &id, false).await?;
-                  let _ = oneshot.send(false);
-                }
+                    } else {
+                      self.update_word_progress(db, &id, false).await?;
+                      let _ = oneshot.send(false);
+                    }
                 
-              } else {
-                // If emptied generate a new challenge with the current kind
-                // eprintln!("generating new");
-                // self.generate_challenge(db, &challenge_kind, "hop".to_string()).await?;
+                  } else {
+                    return Err(AppError::Challenge);
+                  }
+                },
+                // None -> When there is a change of challenge kind without a response in tui for reload
+                // In that case we just remove the challenge from the book
+                None => {
+                  let _ = self.challenge_book.remove(&id);
+                }
               }
 
         },

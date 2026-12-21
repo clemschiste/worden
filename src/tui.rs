@@ -707,6 +707,18 @@ impl App {
                     .position(|k| *k == self.current_challenge_kind)
                     .unwrap_or(0);
                 self.current_challenge_kind = kinds[(idx + kinds.len() - 1) % kinds.len()];
+
+                // Sending response with a None value to get rid of the current challenge
+                let (result_tx, _) = oneshot::channel::<bool>();
+                let _ = core_handle
+                    .command_tx
+                    .try_send(CoreCommand::ChallengeResponse {
+                        id: chall.id,
+                        response: None,
+                        oneshot: result_tx,
+                    });
+                chall.request();
+                self.send_challenge_request(core_handle);
             }
             KeyCode::Down => {
                 let kinds = ChallengeKind::all();
@@ -715,6 +727,18 @@ impl App {
                     .position(|k| *k == self.current_challenge_kind)
                     .unwrap_or(0);
                 self.current_challenge_kind = kinds[(idx + 1) % kinds.len()];
+
+                // Sending response with a None value to get rid of the current challenge
+                let (result_tx, _) = oneshot::channel::<bool>();
+                let _ = core_handle
+                    .command_tx
+                    .try_send(CoreCommand::ChallengeResponse {
+                        id: chall.id,
+                        response: None,
+                        oneshot: result_tx,
+                    });
+                chall.request();
+                self.send_challenge_request(core_handle);
             }
             KeyCode::Left | KeyCode::Right => {
                 if chall.received || chall.waiting {
@@ -729,7 +753,7 @@ impl App {
                         .command_tx
                         .try_send(CoreCommand::ChallengeResponse {
                             id: chall.id,
-                            response: chall.user_input.clone(),
+                            response: Some(chall.user_input.clone()),
                             oneshot: result_tx,
                         });
                     chall.result_rx = Some(result_rx);
@@ -1182,7 +1206,7 @@ fn render_form_row(
 
     let mut spans = vec![
         Span::styled(if focused { "▸ " } else { "  " }, marker_style),
-        Span::styled(format!("{:<15}", label), label_style),
+        Span::styled(format!("{:<18}", label), label_style),
     ];
 
     if selector {
