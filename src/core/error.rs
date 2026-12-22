@@ -12,4 +12,12 @@ pub enum AppError {
     ChannelReceive,
     #[error("Failed to send: receiver dropped")]
     ChannelSend,
+    #[error("App initialization error: could not find $HOME directory path from the system.")]
+    PathError,
+    #[error("Could not convert path directory")]
+    InitializationError,
+    #[error("Could not initialize database: {0}")]
+    DatabaseInitError(#[from] std::io::Error),
+    #[error("Could not migrate database: {0}")]
+    MigrateError(#[from] sqlx::migrate::MigrateError),
 }

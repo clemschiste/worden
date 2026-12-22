@@ -1,12 +1,12 @@
 start:
-    export SQLX_OFFLINE=true && cargo run --bin setup && cargo run --bin worden
+    export SQLX_OFFLINE=true && cargo run worden
 
 test:
     export SQLX_OFFLINE=true && cargo test
 
 prep:
-    cargo sqlx prepare --database-url sqlite://./data/app.db
+    cargo sqlx prepare --database-url sqlite://$HOME/.local/share/worden/worden.db
 
 migrate:
-    sqlx migrate run --database-url sqlite://./data/app.db
+    sqlx migrate run --database-url sqlite://$HOME/.local/share/worden/worden.db
 

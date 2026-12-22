@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use tokio::sync::{mpsc, watch};
 use crate::challenges::model::Challenge;
-use crate::config::config::get_config;
+use crate::config::config::AppConfig;
 use crate::config::state::db_connect;
 use crate::core::error::AppError;
 use crate::core::model::{Core, CoreCommand, CoreHandle, Snapshot};
@@ -17,8 +17,8 @@ pub mod core;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
 
-    let config = get_config()?;
-    let db_core = db_connect(&config.database.database_path).await?;
+    let config = AppConfig::new("worden")?;
+    let db_core = db_connect(config.database_path).await?;
 
     let word_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM words")
         .fetch_one(&db_core)

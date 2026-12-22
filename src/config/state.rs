@@ -1,34 +1,41 @@
-use std::{fs::OpenOptions, path::Path};
+use std::{fs::OpenOptions, path::PathBuf};
 use sqlx::{Pool, Sqlite, SqlitePool, migrate::Migrator, sqlite::{SqliteConnectOptions, SqlitePoolOptions}};
 
-use crate::config::config::AppConfig;
+use crate::{config::config::AppConfig, core::error::AppError};
 
 #[derive(Clone, Debug)]
 pub struct AppState {
     pub db: SqlitePool,
     pub config: AppConfig,
-
 }
 
-pub async fn db_connect(path: &str) -> Result<Pool<Sqlite>, sqlx::Error> {
+pub async fn db_connect(path: PathBuf) -> Result<Pool<Sqlite>, AppError> {
     // Check if path exists
-    let db_exists = Path::new(path).try_exists()?;
+    let db_exists = path.try_exists()?;
+
+    let db_path = path.join("worden.db");
+    let db_path = db_path.to_str().ok_or(AppError::PathError)?;
 
     // If it does not exists, create it
     if !db_exists {
-        print!("Creating a new database in {}... ", path);
+        let dir_path = path.clone();
+        let dir_path = dir_path.to_str().ok_or(AppError::PathError)?;
+        print!("Creating a new database in {:?}... ", path);
+
+        std::fs::DirBuilder::new()
+            .create(dir_path).map_err(AppError::DatabaseInitError)?;
 
         OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(path)
-            .map_err(sqlx::Error::Io)?;
+            .open(db_path)
+            .map_err(AppError::DatabaseInitError)?;
     } else {
-        println!("Using existing database in {}.", path);
+        println!("Using existing database in {:?}.", db_path);
     }
 
-    let database_url = format!("sqlite://{}", path);
+    let database_url = format!("sqlite://{:?}", db_path);
 
     print!("Connecting to db at {}... ", database_url);
 
@@ -36,13 +43,13 @@ pub async fn db_connect(path: &str) -> Result<Pool<Sqlite>, sqlx::Error> {
         .max_connections(3)
         .connect_with(
             SqliteConnectOptions::new()
-                .filename(path)
+                .filename(db_path)
                 .foreign_keys(true)
             )
-        .await?;
+        .await.map_err(AppError::Database)?;
 
     print!("Checking for migrations... ");
-    MIGRATOR.run(&db).await?;
+    MIGRATOR.run(&db).await.map_err(AppError::MigrateError)?;
 
     println!("Done.");
     Ok(db)
