@@ -2,6 +2,8 @@
 name = "worden"
 version = "0.1.0"
 edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/clemschiste/worden"
 
 [dependencies]
 sqlx = {version = "0.9.0", features = ["sqlite", "runtime-tokio", "macros", "chrono"]}
