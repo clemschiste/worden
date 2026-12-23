@@ -1,7 +1,7 @@
 //! For eventual api support
 use axum::{Json, extract::State, http::StatusCode};
 
-use crate::{config::state::AppState, words::{create::service::insert_word, error::to_http, model::WordPost}};
+use crate::{config::AppState, words::{create::service::insert_word, error::to_http, model::WordPost}};
 
 pub async fn post_word(
     State(state): State<AppState>,

@@ -2,8 +2,7 @@ use std::collections::HashMap;
 
 use tokio::sync::{mpsc, watch};
 use crate::challenges::model::Challenge;
-use crate::config::config::AppConfig;
-use crate::config::state::db_connect;
+use crate::config::{AppConfig, db_connect};
 use crate::core::error::AppError;
 use crate::core::model::{Core, CoreCommand, CoreHandle, Snapshot};
 use crate::core::thread::core_loop;

@@ -120,7 +120,7 @@ Project layout:
 src/
   main.rs        entry point, channels and core loop spawn
   tui.rs         terminal UI, input handling and rendering
-  config/        configuration and SQLite connection / migrations
+  config.rs        configuration and SQLite connection / migrations
   core/          application core and commands
   words/         word creation, deletion and progression
   challenges/    challenge generation and validation

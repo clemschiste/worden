@@ -1,7 +1,7 @@
 //! For eventual api support
 use axum::{extract::{Path, State}, http::StatusCode};
 
-use crate::{config::state::AppState, words::error::to_http};
+use crate::{config::AppState, words::error::to_http};
 use super::service::remove_word;
 
 pub async fn delete_word(

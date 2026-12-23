@@ -1,5 +1,5 @@
 use std::io;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use tokio::sync::oneshot;
@@ -15,7 +15,7 @@ use ratatui::{
 
 use crate::{
     challenges::model::{ChallengeKind, ChallengeRequest},
-    core::model::{CoreCommand, CoreHandle},
+    core::model::{AnswerOutcome, CoreCommand, CoreHandle, Response},
 };
 use crate::{
     core::error::AppError,
@@ -180,8 +180,9 @@ struct ChallengeState {
     waiting: bool,
     received: bool,
     empty: bool,
-    validation: Option<bool>,
-    result_rx: Option<oneshot::Receiver<bool>>,
+    validation: Option<AnswerOutcome>,
+    result_rx: Option<oneshot::Receiver<AnswerOutcome>>,
+    feedback_until: Option<Instant>,
 }
 
 impl ChallengeState {
@@ -196,6 +197,7 @@ impl ChallengeState {
             empty: false,
             validation: None,
             result_rx: None,
+            feedback_until: None,
         }
     }
 
@@ -209,6 +211,7 @@ impl ChallengeState {
         self.empty = empty;
         self.validation = None;
         self.result_rx = None;
+        self.feedback_until = None;
     }
 
     fn request(&mut self) {
@@ -221,6 +224,7 @@ impl ChallengeState {
         self.empty = false;
         self.validation = None;
         self.result_rx = None;
+        self.feedback_until = None;
     }
 }
 
@@ -338,7 +342,7 @@ impl App {
                     }
                     AppAction::ReloadChallenge => {
                         self.add_word = form;
-                        self.reload_challenge(core_handle, None);
+                        self.reload_challenge(core_handle);
                     }
                     AppAction::None => {
                         self.add_word = form;
@@ -365,7 +369,7 @@ impl App {
                     }
                     AppAction::ReloadChallenge => {
                         self.challenge = chall;
-                        self.reload_challenge(core_handle, None);
+                        self.reload_challenge(core_handle);
                     }
                 }
             }
@@ -419,10 +423,8 @@ impl App {
     }
 
     /// Reset the challenge state and ask the core for a new challenge.
-    /// `feedback` optionally keeps the last validation result visible while waiting.
-    fn reload_challenge(&mut self, core_handle: &CoreHandle, feedback: Option<bool>) {
+    fn reload_challenge(&mut self, core_handle: &CoreHandle) {
         self.challenge.request();
-        self.challenge.validation = feedback;
         self.send_challenge_request(core_handle);
     }
 
@@ -700,6 +702,8 @@ impl App {
             KeyCode::BackTab => {
                 return AppAction::SwitchZoneBack;
             }
+            // Lock the challenge while its feedback is displayed.
+            _ if chall.feedback_until.is_some() => {}
             KeyCode::Up => {
                 let kinds = ChallengeKind::all();
                 let idx = kinds
@@ -708,13 +712,12 @@ impl App {
                     .unwrap_or(0);
                 self.current_challenge_kind = kinds[(idx + kinds.len() - 1) % kinds.len()];
 
-                // Sending response with a None value to get rid of the current challenge
-                let (result_tx, _) = oneshot::channel::<bool>();
+                let (result_tx, _) = oneshot::channel::<AnswerOutcome>();
                 let _ = core_handle
                     .command_tx
                     .try_send(CoreCommand::ChallengeResponse {
                         id: chall.id,
-                        response: None,
+                        response: Response::Skip,
                         oneshot: result_tx,
                     });
                 chall.request();
@@ -729,12 +732,12 @@ impl App {
                 self.current_challenge_kind = kinds[(idx + 1) % kinds.len()];
 
                 // Sending response with a None value to get rid of the current challenge
-                let (result_tx, _) = oneshot::channel::<bool>();
+                let (result_tx, _) = oneshot::channel::<AnswerOutcome>();
                 let _ = core_handle
                     .command_tx
                     .try_send(CoreCommand::ChallengeResponse {
                         id: chall.id,
-                        response: None,
+                        response: Response::Skip,
                         oneshot: result_tx,
                     });
                 chall.request();
@@ -748,12 +751,14 @@ impl App {
             }
             KeyCode::Enter => {
                 if chall.received && !chall.empty && chall.result_rx.is_none() {
-                    let (result_tx, result_rx) = oneshot::channel::<bool>();
+                    let (result_tx, result_rx) = oneshot::channel::<AnswerOutcome>();
                     let _ = core_handle
                         .command_tx
                         .try_send(CoreCommand::ChallengeResponse {
                             id: chall.id,
-                            response: Some(chall.user_input.clone()),
+                            response: Response::Answer {
+                                response: chall.user_input.clone(),
+                            },
                             oneshot: result_tx,
                         });
                     chall.result_rx = Some(result_rx);
@@ -761,8 +766,14 @@ impl App {
             }
             KeyCode::Backspace => {
                 chall.user_input.pop();
+                if matches!(chall.validation, Some(AnswerOutcome::Invalid)) {
+                    chall.validation = None;
+                }
             }
             KeyCode::Char(c) => {
+                if matches!(chall.validation, Some(AnswerOutcome::Invalid)) {
+                    chall.validation = None;
+                }
                 chall.user_input.push(c);
             }
             _ => {}
@@ -827,7 +838,7 @@ impl CoreHandle {
         let mut app = App::new();
 
         // Demander un challenge dès le démarrage (affiché par défaut).
-        app.reload_challenge(&self, None);
+        app.reload_challenge(&self);
 
         loop {
             // Poll pour un challenge produit par le core (non bloquant).
@@ -845,20 +856,35 @@ impl CoreHandle {
             // Poll pour le résultat de validation d'une réponse envoyée (non bloquant).
             if let Some(mut rx) = app.challenge.result_rx.take() {
                 match rx.try_recv() {
-                    Ok(result) => {
-                        // The answered challenge is no longer valid: keep the
-                        // feedback briefly and immediately request the next one.
-                        app.reload_challenge(&self, Some(result));
+                    Ok(AnswerOutcome::Invalid) => {
+                        // Empty answer: keep the current challenge and let the user retry.
+                        app.challenge.validation = Some(AnswerOutcome::Invalid);
+                        app.challenge.user_input.clear();
+                        app.challenge.result_rx = None;
+                    }
+                    Ok(outcome) => {
+                        // Keep the feedback visible for a moment before loading the next challenge.
+                        app.challenge.validation = Some(outcome);
+                        app.challenge.feedback_until = Some(Instant::now() + FEEDBACK_DURATION);
+                        app.challenge.result_rx = None;
                     }
                     Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
                         // Pas encore de résultat, on remet le receiver pour le prochain tour.
                         app.challenge.result_rx = Some(rx);
                     }
                     Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                        // Channel fermé, on considère comme échec.
-                        app.reload_challenge(&self, Some(false));
+                        // Channel fermé : demander simplement un nouveau challenge.
+                        app.reload_challenge(&self);
                     }
                 }
+            }
+
+            if app
+                .challenge
+                .feedback_until
+                .is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                app.reload_challenge(&self);
             }
 
             // Keep the word count shown in Character / Stats in sync with the core.
@@ -888,6 +914,8 @@ impl CoreHandle {
 }
 
 // --- Theme -----------------------------------------------------------------
+
+const FEEDBACK_DURATION: Duration = Duration::from_millis(600);
 
 const ACCENT: Color = Color::Rgb(200, 180, 150);
 const ACCENT_SOFT: Color = Color::Rgb(230, 165, 20);
@@ -1313,13 +1341,15 @@ fn render_challenge(
 
     let answer_border = if !active {
         BORDER
-    } else if chall.validation == Some(true) {
-        SUCCESS
-    } else if chall.validation == Some(false) {
-        ERROR
     } else {
-        ACCENT
+        match chall.validation {
+            Some(AnswerOutcome::Correct) => SUCCESS,
+            Some(AnswerOutcome::Incorrect) => ERROR,
+            Some(AnswerOutcome::Invalid) => ACCENT,
+            None => ACCENT,
+        }
     };
+
     let answer_block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -1347,19 +1377,26 @@ fn render_challenge(
     }
 
     let feedback = match chall.validation {
-        Some(true) => Line::from(vec![
+        Some(AnswerOutcome::Correct) => Line::from(vec![
             Span::styled(
                 "✓ Correct!",
                 Style::default().fg(SUCCESS).add_modifier(Modifier::BOLD),
             ),
             Span::styled("   Loading next challenge…", Style::default().fg(MUTED)),
         ]),
-        Some(false) => Line::from(vec![
+        Some(AnswerOutcome::Incorrect) => Line::from(vec![
             Span::styled(
                 "✗ Not quite.",
                 Style::default().fg(ERROR).add_modifier(Modifier::BOLD),
             ),
             Span::styled("   Loading next challenge…", Style::default().fg(MUTED)),
+        ]),
+        Some(AnswerOutcome::Invalid) => Line::from(vec![
+            Span::styled(
+                "✗ Empty response.",
+                Style::default().fg(ERROR).add_modifier(Modifier::ITALIC),
+            ),
+            Span::styled("   Try again", Style::default().fg(MUTED)),
         ]),
         None => Line::from(""),
     };

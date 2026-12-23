@@ -25,11 +25,22 @@ pub struct CoreHandle {
 pub enum CoreCommand {
     Entry { entry: WordPost },
     ChallengeRequest { request: ChallengeRequest },
-    ChallengeResponse { id: Uuid, response: Option<String>, oneshot: oneshot::Sender<bool> }
+    ChallengeResponse { id: Uuid, response: Response, oneshot: oneshot::Sender<AnswerOutcome> }
 }
 
 pub struct Snapshot {
     pub word_count: u32,
+}
+
+pub enum Response {
+  Skip,
+  Answer { response: String }
+}
+
+pub enum AnswerOutcome {
+  Correct,
+  Incorrect,
+  Invalid,
 }
 
 impl Core {
@@ -56,24 +67,30 @@ impl Core {
           // Response
             CoreCommand::ChallengeResponse { id, response, oneshot } => {
               match response {
-                Some(value) => {
+                Response::Answer { response: value } => {
+                  // normalize response
+                  let value = value.trim().to_lowercase();
+
+                  // if empty, send invalid
+                  if value.is_empty() {
+                    let _ = oneshot.send(AnswerOutcome::Invalid);
+                    return Ok(());
+                  }
+
                   if let Some(truth) = self.challenge_book.get(&id) {
-                    if value == *truth.response {
-                      self.update_word_progress(db, &id, true).await?;
-                      let _ = oneshot.send(true);
-                  
-                    } else {
-                      self.update_word_progress(db, &id, false).await?;
-                      let _ = oneshot.send(false);
-                    }
-                
+                      if value == *truth.response.trim().to_lowercase() {
+                        self.update_word_progress(db, &id, true).await?;
+                        let _ = oneshot.send(AnswerOutcome::Correct);
+                      } else {
+                        self.update_word_progress(db, &id, false).await?;
+                        let _ = oneshot.send(AnswerOutcome::Incorrect);
+                      }
                   } else {
                     return Err(AppError::Challenge);
                   }
                 },
-                // None -> When there is a change of challenge kind without a response in tui for reload
                 // In that case we just remove the challenge from the book
-                None => {
+                Response::Skip => {
                   let _ = self.challenge_book.remove(&id);
                 }
               }
