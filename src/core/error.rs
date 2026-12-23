@@ -6,7 +6,7 @@ pub enum AppError {
     Challenge,
     #[error("Database error: {0}")]
     Database(#[from] sqlx::Error),
-    #[error("Failed to receive: sender dropped")]
+    #[error(transparent)]
     WordService(#[from] WordServiceError),
     #[error("Failed to receive: sender dropped")]
     ChannelReceive,

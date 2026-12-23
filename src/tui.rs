@@ -744,8 +744,8 @@ impl App {
                 .try_send(CoreCommand::Entry { entry })
             {
                 Ok(()) => {
-                    form.status = Some(Status::Info("Word added successfully.".into()));
                     *form = AddWordState::new();
+                    form.status = Some(Status::Info("Word added successfully.".into()));
                     true
                 }
                 Err(_) => {
