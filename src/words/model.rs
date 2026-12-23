@@ -7,6 +7,16 @@ pub struct Word {
     translation: String,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct WordEntry {
+    pub id: i64,
+    pub word: String,
+    pub translation: String,
+    pub params: WordParams,
+    pub attempts: u32,
+    pub correct_attempts: u32,
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(try_from = "RawWordPost")]
 pub struct WordPost {
@@ -76,11 +86,55 @@ pub enum Gender {
     De,
 }
 
+impl Gender {
+    pub fn as_db_str(&self) -> &'static str {
+        match self {
+            Gender::Het => "het",
+            Gender::De => "de",
+        }
+    }
+
+    pub fn from_db_str(value: &str) -> Option<Self> {
+        match value {
+            "het" => Some(Gender::Het),
+            "de" => Some(Gender::De),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
 pub enum Auxiliary {
     Zijn,
     Hebben,
     Both,
+}
+
+impl Auxiliary {
+    pub fn as_db_str(&self) -> &'static str {
+        match self {
+            Auxiliary::Zijn => "zijn",
+            Auxiliary::Hebben => "hebben",
+            Auxiliary::Both => "both",
+        }
+    }
+
+    pub fn from_db_str(value: &str) -> Option<Self> {
+        match value {
+            "zijn" => Some(Auxiliary::Zijn),
+            "hebben" => Some(Auxiliary::Hebben),
+            "both" => Some(Auxiliary::Both),
+            _ => None,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Auxiliary::Zijn => "zijn",
+            Auxiliary::Hebben => "hebben",
+            Auxiliary::Both => "both",
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

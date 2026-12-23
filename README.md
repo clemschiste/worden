@@ -15,8 +15,10 @@ challenges right in your terminal. Progress is stored locally between sessions.
   - **Translate** — translate a word;
   - **Past participle** — give the past participle of a verb.
 - Per-word progress tracking in SQLite (attempts, correct answers, timestamps).
+- Editable dictionary: list all words, filter them with a live search bar,
+  edit a word or delete it (with confirmation).
 - Keyboard-driven interface with a help overlay.
-- Character and Stats sections are placeholders for now and will grow over time.
+- Stats section is a placeholder for now and will grow over time.
 
 ## Installation
 
@@ -86,7 +88,7 @@ Global:
 | `Tab` / `Shift+Tab` | Next / previous section |
 | `Esc` | Focus the sidebar |
 | `1` – `4` | Jump to a section (sidebar) |
-| `q` | Quit from sidebar, Character or Stats |
+| `q` | Quit from sidebar, Words or Stats |
 | `Ctrl+C` | Always quit |
 
 Sidebar:
@@ -103,6 +105,25 @@ Add word:
 | `↑` / `↓` | Move between fields |
 | `←` / `→` | Change a selector |
 | `Enter` | Confirm selector / submit the word |
+
+Words (dictionary):
+
+| Key | Action |
+| --- | --- |
+| `/` | Focus the search bar (filters live) |
+| `↑` / `↓` | Move between words (also while searching) |
+| `Enter` | Edit the selected word |
+| `d` / `Delete` | Delete the selected word (then `y` / `n`) |
+| `Esc` | Clear the search / cancel edit / focus the sidebar |
+
+While editing:
+
+| Key | Action |
+| --- | --- |
+| `↑` / `↓` | Move between fields |
+| `←` / `→` | Change a selector |
+| `Enter` | Save the word |
+| `Esc` | Cancel |
 
 Challenge:
 
@@ -122,7 +143,7 @@ src/
   tui.rs         terminal UI, input handling and rendering
   config.rs        configuration and SQLite connection / migrations
   core/          application core and commands
-  words/         word creation, deletion and progression
+  words/         word listing, creation, edition, deletion and progression
   challenges/    challenge generation and validation
 migrations/      SQLx migrations (embedded into the binary)
 .sqlx/           offline SQLx query cache

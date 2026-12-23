@@ -19,7 +19,7 @@ use crate::{
 };
 use crate::{
     core::error::AppError,
-    words::model::{Adjective, Auxiliary, Gender, Noun, Verb, WordParams, WordPost},
+    words::model::{Adjective, Auxiliary, Gender, Noun, Verb, WordEntry, WordParams, WordPost},
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -52,20 +52,20 @@ enum Status {
 enum Zone {
     AddWord,
     Challenge,
-    Character,
+    Words,
     Stats,
 }
 
 impl Zone {
     fn all() -> [Zone; 4] {
-        [Zone::AddWord, Zone::Challenge, Zone::Character, Zone::Stats]
+        [Zone::AddWord, Zone::Challenge, Zone::Words, Zone::Stats]
     }
 
     fn label(&self) -> &'static str {
         match self {
             Zone::AddWord => "Add word",
             Zone::Challenge => "Challenge",
-            Zone::Character => "Character",
+            Zone::Words => "Words",
             Zone::Stats => "Stats",
         }
     }
@@ -170,6 +170,78 @@ impl AddWordState {
         };
         WordPost::new(&self.word, &self.translation, params).map_err(|e| e.to_string())
     }
+
+    fn from_entry(entry: &WordEntry) -> Self {
+        let mut state = Self::new();
+        state.word = entry.word.clone();
+        state.translation = entry.translation.clone();
+        match &entry.params {
+            WordParams::Noun { params } => {
+                state.word_type = WordType::Noun;
+                state.noun_gender = params.gender;
+                state.noun_plural = params.plural.clone();
+            }
+            WordParams::Verb { params } => {
+                state.word_type = WordType::Verb;
+                state.verb_past_participle = params.past_participle.clone();
+                state.verb_auxiliary = params.auxiliary;
+            }
+            WordParams::Adjective { params } => {
+                state.word_type = WordType::Adjective;
+                state.adj_superlative = params.superlative.clone();
+                state.adj_comparative = params.comparative.clone();
+            }
+        }
+        state
+    }
+
+    fn push_char(&mut self, c: char) {
+        match self.focus {
+            0 => self.word.push(c),
+            1 => self.translation.push(c),
+            3 if is_dynamic_text_1(self) => match self.word_type {
+                WordType::Verb => self.verb_past_participle.push(c),
+                WordType::Adjective => self.adj_superlative.push(c),
+                _ => {}
+            },
+            4 if is_dynamic_text_2(self) => match self.word_type {
+                WordType::Noun => self.noun_plural.push(c),
+                WordType::Adjective => self.adj_comparative.push(c),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    fn pop_char(&mut self) {
+        match self.focus {
+            0 => {
+                self.word.pop();
+            }
+            1 => {
+                self.translation.pop();
+            }
+            3 if is_dynamic_text_1(self) => match self.word_type {
+                WordType::Verb => {
+                    self.verb_past_participle.pop();
+                }
+                WordType::Adjective => {
+                    self.adj_superlative.pop();
+                }
+                _ => {}
+            },
+            4 if is_dynamic_text_2(self) => match self.word_type {
+                WordType::Noun => {
+                    self.noun_plural.pop();
+                }
+                WordType::Adjective => {
+                    self.adj_comparative.pop();
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
 }
 
 struct ChallengeState {
@@ -228,13 +300,61 @@ impl ChallengeState {
     }
 }
 
-struct CharacterState {
-    known_words: u32,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WordsMode {
+    Navigation,
+    Search,
+    ConfirmDelete,
+    Edit,
 }
 
-impl CharacterState {
+struct WordEditor {
+    id: i64,
+    form: AddWordState,
+}
+
+struct WordsState {
+    items: Vec<WordEntry>,
+    query: String,
+    selected: usize,
+    mode: WordsMode,
+    editor: Option<WordEditor>,
+    status: Option<Status>,
+}
+
+impl WordsState {
     fn new() -> Self {
-        Self { known_words: 0 }
+        Self {
+            items: Vec::new(),
+            query: String::new(),
+            selected: 0,
+            mode: WordsMode::Navigation,
+            editor: None,
+            status: None,
+        }
+    }
+
+    fn filtered(&self) -> Vec<&WordEntry> {
+        filter_words(&self.items, &self.query)
+    }
+
+    fn filtered_count(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|entry| matches_query(entry, &self.query))
+            .count()
+    }
+
+    fn selected_entry(&self) -> Option<&WordEntry> {
+        self.filtered().get(self.selected).copied()
+    }
+
+    fn clamp_selection(&mut self, count: usize) {
+        if count == 0 {
+            self.selected = 0;
+        } else if self.selected >= count {
+            self.selected = count - 1;
+        }
     }
 }
 
@@ -251,7 +371,7 @@ impl StatsState {
 struct App {
     add_word: AddWordState,
     challenge: ChallengeState,
-    character: CharacterState,
+    words: WordsState,
     stats: StatsState,
     active_zone: Zone,
     current_challenge_kind: ChallengeKind,
@@ -265,7 +385,7 @@ impl App {
         Self {
             add_word: AddWordState::new(),
             challenge: ChallengeState::waiting(),
-            character: CharacterState::new(),
+            words: WordsState::new(),
             stats: StatsState::new(),
             active_zone: Zone::AddWord,
             current_challenge_kind: ChallengeKind::all()[1],
@@ -309,15 +429,20 @@ impl App {
             return;
         }
 
-        // Esc always brings focus back to the sidebar.
-        if key.code == KeyCode::Esc {
+        // Esc brings focus back to the sidebar, unless a Words sub-mode
+        // (search, edit, delete confirmation) needs to handle it first.
+        if key.code == KeyCode::Esc
+            && !(self.active_zone == Zone::Words && self.words.mode != WordsMode::Navigation)
+        {
             self.sidebar_focused = true;
             return;
         }
 
         // '?' opens help in zones without a text input.
         if key.code == KeyCode::Char('?')
-            && matches!(self.active_zone, Zone::Character | Zone::Stats)
+            && (self.active_zone == Zone::Stats
+                || (self.active_zone == Zone::Words
+                    && self.words.mode == WordsMode::Navigation))
         {
             self.show_help = true;
             return;
@@ -373,26 +498,26 @@ impl App {
                     }
                 }
             }
-            Zone::Character => {
-                let mut char_state = std::mem::replace(&mut self.character, CharacterState::new());
-                match self.handle_character_key(key, &mut char_state) {
+            Zone::Words => {
+                let mut words = std::mem::replace(&mut self.words, WordsState::new());
+                match self.handle_words_key(key, &mut words, core_handle) {
                     AppAction::SwitchZone => {
                         self.switch_zone();
-                        self.character = char_state;
+                        self.words = words;
                     }
                     AppAction::SwitchZoneBack => {
                         self.switch_zone_back();
-                        self.character = char_state;
+                        self.words = words;
                     }
                     AppAction::Quit => {
                         self.should_quit = true;
-                        self.character = char_state;
+                        self.words = words;
                     }
                     AppAction::None => {
-                        self.character = char_state;
+                        self.words = words;
                     }
                     AppAction::ReloadChallenge => {
-                        self.character = char_state;
+                        self.words = words;
                     }
                 }
             }
@@ -456,7 +581,7 @@ impl App {
                 self.sidebar_focused = false;
             }
             KeyCode::Char('3') => {
-                self.active_zone = Zone::Character;
+                self.active_zone = Zone::Words;
                 self.sidebar_focused = false;
             }
             KeyCode::Char('4') => {
@@ -474,8 +599,8 @@ impl App {
     fn switch_zone(&mut self) {
         self.active_zone = match self.active_zone {
             Zone::AddWord => Zone::Challenge,
-            Zone::Challenge => Zone::Character,
-            Zone::Character => Zone::Stats,
+            Zone::Challenge => Zone::Words,
+            Zone::Words => Zone::Stats,
             Zone::Stats => Zone::AddWord,
         };
     }
@@ -484,8 +609,8 @@ impl App {
         self.active_zone = match self.active_zone {
             Zone::AddWord => Zone::Stats,
             Zone::Challenge => Zone::AddWord,
-            Zone::Character => Zone::Challenge,
-            Zone::Stats => Zone::Character,
+            Zone::Words => Zone::Challenge,
+            Zone::Stats => Zone::Words,
         };
     }
 
@@ -573,60 +698,8 @@ impl App {
                     }
                 }
             }
-            KeyCode::Backspace => match form.focus {
-                0 => {
-                    form.word.pop();
-                }
-                1 => {
-                    form.translation.pop();
-                }
-                3 if is_dynamic_text_1(form) => match form.word_type {
-                    WordType::Verb => {
-                        form.verb_past_participle.pop();
-                    }
-                    WordType::Adjective => {
-                        form.adj_superlative.pop();
-                    }
-                    _ => {}
-                },
-                4 if is_dynamic_text_2(form) => match form.word_type {
-                    WordType::Noun => {
-                        form.noun_plural.pop();
-                    }
-                    WordType::Adjective => {
-                        form.adj_comparative.pop();
-                    }
-                    _ => {}
-                },
-                _ => {}
-            },
-            KeyCode::Char(c) => match form.focus {
-                0 => {
-                    form.word.push(c);
-                }
-                1 => {
-                    form.translation.push(c);
-                }
-                3 if is_dynamic_text_1(form) => match form.word_type {
-                    WordType::Verb => {
-                        form.verb_past_participle.push(c);
-                    }
-                    WordType::Adjective => {
-                        form.adj_superlative.push(c);
-                    }
-                    _ => {}
-                },
-                4 if is_dynamic_text_2(form) => match form.word_type {
-                    WordType::Noun => {
-                        form.noun_plural.push(c);
-                    }
-                    WordType::Adjective => {
-                        form.adj_comparative.push(c);
-                    }
-                    _ => {}
-                },
-                _ => {}
-            },
+            KeyCode::Backspace => form.pop_char(),
+            KeyCode::Char(c) => form.push_char(c),
             _ => {}
         }
         AppAction::None
@@ -781,26 +854,214 @@ impl App {
         AppAction::None
     }
 
-    // --- Character zone -----------------------------------------------------
+    // --- Words zone ---------------------------------------------------------
 
-    fn handle_character_key(
+    fn handle_words_key(
         &mut self,
         key: KeyEvent,
-        _char_state: &mut CharacterState,
+        words: &mut WordsState,
+        core_handle: &CoreHandle,
     ) -> AppAction {
         match key.code {
-            KeyCode::Tab => {
-                return AppAction::SwitchZone;
+            KeyCode::Tab => return AppAction::SwitchZone,
+            KeyCode::BackTab => return AppAction::SwitchZoneBack,
+            _ => {}
+        }
+
+        match words.mode {
+            WordsMode::Navigation => self.handle_words_navigation_key(key, words),
+            WordsMode::Search => self.handle_words_search_key(key, words),
+            WordsMode::ConfirmDelete => {
+                self.handle_words_confirm_delete_key(key, words, core_handle)
             }
-            KeyCode::BackTab => {
-                return AppAction::SwitchZoneBack;
+            WordsMode::Edit => self.handle_words_edit_key(key, words, core_handle),
+        }
+    }
+
+    fn handle_words_navigation_key(&mut self, key: KeyEvent, words: &mut WordsState) -> AppAction {
+        match key.code {
+            KeyCode::Up => {
+                words.selected = words.selected.saturating_sub(1);
             }
-            KeyCode::Char('q') | KeyCode::Char('Q') => {
-                return AppAction::Quit;
+            KeyCode::Down => {
+                let count = words.filtered_count();
+                if words.selected + 1 < count {
+                    words.selected += 1;
+                }
+            }
+            KeyCode::Char('/') => {
+                words.mode = WordsMode::Search;
+                words.status = None;
+            }
+            KeyCode::Enter => self.start_word_edit(words),
+            KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Delete => {
+                if words.selected_entry().is_some() {
+                    words.mode = WordsMode::ConfirmDelete;
+                    words.status = None;
+                }
+            }
+            KeyCode::Char('q') | KeyCode::Char('Q') => return AppAction::Quit,
+            _ => {}
+        }
+        AppAction::None
+    }
+
+    fn handle_words_search_key(&mut self, key: KeyEvent, words: &mut WordsState) -> AppAction {
+        match key.code {
+            KeyCode::Esc => {
+                words.query.clear();
+                words.selected = 0;
+                words.mode = WordsMode::Navigation;
+            }
+            KeyCode::Enter => self.start_word_edit(words),
+            KeyCode::Up => {
+                words.selected = words.selected.saturating_sub(1);
+            }
+            KeyCode::Down => {
+                let count = words.filtered_count();
+                if words.selected + 1 < count {
+                    words.selected += 1;
+                }
+            }
+            KeyCode::Backspace => {
+                words.query.pop();
+                words.selected = 0;
+            }
+            KeyCode::Char(c) => {
+                words.query.push(c);
+                words.selected = 0;
             }
             _ => {}
         }
         AppAction::None
+    }
+
+    fn handle_words_confirm_delete_key(
+        &mut self,
+        key: KeyEvent,
+        words: &mut WordsState,
+        core_handle: &CoreHandle,
+    ) -> AppAction {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                words.mode = WordsMode::Navigation;
+            }
+            KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                if let Some((id, label)) = words
+                    .selected_entry()
+                    .map(|entry| (entry.id, entry.word.clone()))
+                {
+                    match core_handle
+                        .command_tx
+                        .try_send(CoreCommand::DeleteEntry { id })
+                    {
+                        Ok(()) => {
+                            words.status =
+                                Some(Status::Info(format!("Deleted '{}'.", label)));
+                        }
+                        Err(_) => {
+                            words.status =
+                                Some(Status::Error("Failed to send command to core.".into()));
+                        }
+                    }
+                }
+                words.mode = WordsMode::Navigation;
+            }
+            _ => {}
+        }
+        AppAction::None
+    }
+
+    fn handle_words_edit_key(
+        &mut self,
+        key: KeyEvent,
+        words: &mut WordsState,
+        core_handle: &CoreHandle,
+    ) -> AppAction {
+        match key.code {
+            KeyCode::Esc => {
+                words.editor = None;
+                words.mode = WordsMode::Navigation;
+            }
+            KeyCode::Up => {
+                if let Some(editor) = words.editor.as_mut() {
+                    move_edit_focus(&mut editor.form, false);
+                }
+            }
+            KeyCode::Down => {
+                if let Some(editor) = words.editor.as_mut() {
+                    move_edit_focus(&mut editor.form, true);
+                }
+            }
+            KeyCode::Left => {
+                if let Some(editor) = words.editor.as_mut() {
+                    cycle_edit_selector(&mut editor.form, false);
+                }
+            }
+            KeyCode::Right => {
+                if let Some(editor) = words.editor.as_mut() {
+                    cycle_edit_selector(&mut editor.form, true);
+                }
+            }
+            KeyCode::Enter => {
+                let mut updated = false;
+                if let Some(editor) = words.editor.as_mut() {
+                    if editor.form.focus == editor.form.total_fields() - 1 {
+                        match editor.form.build_word_post() {
+                            Ok(entry) => {
+                                let id = editor.id;
+                                match core_handle
+                                    .command_tx
+                                    .try_send(CoreCommand::UpdateEntry { id, entry })
+                                {
+                                    Ok(()) => updated = true,
+                                    Err(_) => {
+                                        editor.form.status = Some(Status::Error(
+                                            "Failed to send command to core.".into(),
+                                        ));
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                editor.form.status =
+                                    Some(Status::Error(format!("Validation error: {}", e)));
+                            }
+                        }
+                    } else {
+                        cycle_edit_selector(&mut editor.form, true);
+                    }
+                }
+                if updated {
+                    words.editor = None;
+                    words.mode = WordsMode::Navigation;
+                    words.status = Some(Status::Info("Word updated.".into()));
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(editor) = words.editor.as_mut() {
+                    editor.form.pop_char();
+                }
+            }
+            KeyCode::Char(c) => {
+                if let Some(editor) = words.editor.as_mut() {
+                    editor.form.push_char(c);
+                }
+            }
+            _ => {}
+        }
+        AppAction::None
+    }
+
+    fn start_word_edit(&self, words: &mut WordsState) {
+        let editor = words.selected_entry().map(|entry| WordEditor {
+            id: entry.id,
+            form: AddWordState::from_entry(entry),
+        });
+        if let Some(editor) = editor {
+            words.editor = Some(editor);
+            words.mode = WordsMode::Edit;
+            words.status = None;
+        }
     }
 
     // --- Stats zone ---------------------------------------------------------
@@ -828,6 +1089,101 @@ fn is_dynamic_text_1(form: &AddWordState) -> bool {
 
 fn is_dynamic_text_2(form: &AddWordState) -> bool {
     matches!(form.word_type, WordType::Noun | WordType::Adjective)
+}
+
+fn move_edit_focus(form: &mut AddWordState, down: bool) {
+    let last = form.total_fields() - 1;
+    if down {
+        form.focus = match form.focus {
+            1 => 3,
+            focus if focus >= last => last,
+            focus => focus + 1,
+        };
+    } else {
+        form.focus = match form.focus {
+            3 => 1,
+            0 => 0,
+            focus => focus - 1,
+        };
+    }
+}
+
+fn cycle_edit_selector(form: &mut AddWordState, forward: bool) {
+    match form.focus {
+        3 => {
+            if matches!(form.word_type, WordType::Noun) {
+                form.noun_gender = match form.noun_gender {
+                    Gender::De => Gender::Het,
+                    Gender::Het => Gender::De,
+                };
+            }
+        }
+        4 => {
+            if matches!(form.word_type, WordType::Verb) {
+                let aux = [Auxiliary::Zijn, Auxiliary::Hebben, Auxiliary::Both];
+                let idx = aux
+                    .iter()
+                    .position(|a| *a == form.verb_auxiliary)
+                    .unwrap_or(0);
+                let next = if forward {
+                    (idx + 1) % aux.len()
+                } else {
+                    (idx + aux.len() - 1) % aux.len()
+                };
+                form.verb_auxiliary = aux[next];
+            }
+        }
+        _ => {}
+    }
+}
+
+fn matches_query(entry: &WordEntry, query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return true;
+    }
+    let haystack = format!(
+        "{} {} {} {}",
+        entry.word,
+        entry.translation,
+        word_type_label(&entry.params),
+        word_details(&entry.params)
+    )
+    .to_lowercase();
+    query.split_whitespace().all(|token| haystack.contains(token))
+}
+
+fn filter_words<'a>(entries: &'a [WordEntry], query: &str) -> Vec<&'a WordEntry> {
+    entries
+        .iter()
+        .filter(|entry| matches_query(entry, query))
+        .collect()
+}
+
+fn word_type_label(params: &WordParams) -> &'static str {
+    match params {
+        WordParams::Noun { .. } => "Noun",
+        WordParams::Verb { .. } => "Verb",
+        WordParams::Adjective { .. } => "Adjective",
+    }
+}
+
+fn word_details(params: &WordParams) -> String {
+    match params {
+        WordParams::Noun { params } => {
+            format!("{} · plural {}", params.gender.as_db_str(), params.plural)
+        }
+        WordParams::Verb { params } => {
+            format!(
+                "{} · {}",
+                params.past_participle,
+                params.auxiliary.label()
+            )
+        }
+        WordParams::Adjective { params } => {
+            format!("{} · {}", params.comparative, params.superlative)
+        }
+    }
 }
 
 impl CoreHandle {
@@ -887,10 +1243,29 @@ impl CoreHandle {
                 app.reload_challenge(&self);
             }
 
-            // Keep the word count shown in Character / Stats in sync with the core.
-            let word_count = self.snapshot_rx.borrow().word_count;
-            app.character.known_words = word_count;
-            app.stats.word_count = word_count;
+            // Keep the word list and count shown in Words / Stats in sync with the core.
+            let snapshot = self.snapshot_rx.borrow().clone();
+            app.stats.word_count = snapshot.word_count;
+            app.words.items = snapshot.words;
+            let filtered_count = app.words.filtered_count();
+            app.words.clamp_selection(filtered_count);
+
+            while let Ok(error) = self.error_rx.try_recv() {
+                let message = error.to_string();
+                match app.active_zone {
+                    Zone::Words => {
+                        if let Some(editor) = app.words.editor.as_mut() {
+                            editor.form.status = Some(Status::Error(message));
+                        } else {
+                            app.words.status = Some(Status::Error(message));
+                        }
+                    }
+                    Zone::AddWord => {
+                        app.add_word.status = Some(Status::Error(message));
+                    }
+                    _ => {}
+                }
+            }
 
             terminal
                 .draw(|f| ui(f, &app))
@@ -1071,7 +1446,7 @@ fn render_pane(f: &mut Frame, area: Rect, app: &App) {
         Zone::Challenge => {
             render_challenge(f, area, &app.challenge, active, &app.current_challenge_kind)
         }
-        Zone::Character => render_character(f, area, &app.character, active),
+        Zone::Words => render_words(f, area, &app.words, active),
         Zone::Stats => render_stats(f, area, &app.stats, active),
     }
 }
@@ -1101,7 +1476,33 @@ fn render_footer(f: &mut Frame, area: Rect, app: &App) {
                 ("Tab", "section"),
                 ("Esc", "menu"),
             ],
-            Zone::Character | Zone::Stats => vec![
+            Zone::Words => match app.words.mode {
+                WordsMode::Navigation => vec![
+                    ("↑↓", "select"),
+                    ("/", "search"),
+                    ("Enter", "edit"),
+                    ("d", "delete"),
+                    ("Tab", "section"),
+                    ("Esc", "menu"),
+                ],
+                WordsMode::Search => vec![
+                    ("type", "filter"),
+                    ("↑↓", "select"),
+                    ("Enter", "edit"),
+                    ("Esc", "clear"),
+                ],
+                WordsMode::ConfirmDelete => vec![
+                    ("y", "confirm"),
+                    ("n", "cancel"),
+                ],
+                WordsMode::Edit => vec![
+                    ("↑↓", "field"),
+                    ("←→", "change"),
+                    ("Enter", "save"),
+                    ("Esc", "cancel"),
+                ],
+            },
+            Zone::Stats => vec![
                 ("Tab", "section"),
                 ("Esc", "menu"),
                 ("q", "quit"),
@@ -1130,7 +1531,18 @@ fn render_footer(f: &mut Frame, area: Rect, app: &App) {
 // --- Add word ---------------------------------------------------------------
 
 fn render_add_word(f: &mut Frame, area: Rect, form: &AddWordState, active: bool) {
-    let block = panel_block("Add a word", active);
+    render_word_form(f, area, "Add a word", form, active, false);
+}
+
+fn render_word_form(
+    f: &mut Frame,
+    area: Rect,
+    title: &str,
+    form: &AddWordState,
+    active: bool,
+    type_locked: bool,
+) {
+    let block = panel_block(title, active);
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -1167,7 +1579,7 @@ fn render_add_word(f: &mut Frame, area: Rect, form: &AddWordState, active: bool)
         "Type",
         form.word_type.label(),
         focus == 2 && active,
-        true,
+        !type_locked,
     );
 
     render_form_row(
@@ -1196,9 +1608,14 @@ fn render_add_word(f: &mut Frame, area: Rect, form: &AddWordState, active: bool)
     } else {
         Style::default().fg(ACCENT).bg(SURFACE)
     };
+    let submit_label = if type_locked {
+        " Save changes (Enter) "
+    } else {
+        " Submit word (Enter) "
+    };
     let submit = Line::from(vec![
         Span::styled(if submit_focused { "▸ " } else { "  " }, submit_style),
-        Span::styled(" Submit word (Enter) ", submit_style),
+        Span::styled(submit_label, submit_style),
     ]);
     f.render_widget(Paragraph::new(submit), rows[7]);
 
@@ -1403,57 +1820,166 @@ fn render_challenge(
     f.render_widget(Paragraph::new(feedback), rows[7]);
 }
 
-// --- Character --------------------------------------------------------------
+// --- Words ------------------------------------------------------------------
 
-fn render_character(f: &mut Frame, area: Rect, char_state: &CharacterState, active: bool) {
-    let block = panel_block("Character", active);
+fn render_words(f: &mut Frame, area: Rect, words: &WordsState, active: bool) {
+    let block = panel_block("Words", active);
     let inner = block.inner(area);
     f.render_widget(block, area);
+
+    if words.mode == WordsMode::Edit {
+        if let Some(editor) = words.editor.as_ref() {
+            render_word_form(f, inner, "Edit word", &editor.form, active, true);
+        }
+        return;
+    }
 
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(5),
-            Constraint::Length(1),
-            Constraint::Min(0),
+            Constraint::Length(1), // Search bar
+            Constraint::Length(1), // Spacer
+            Constraint::Length(1), // Table header
+            Constraint::Min(0),    // Word list
+            Constraint::Length(1), // Status / count
         ])
         .split(inner);
 
-    render_card(
-        f,
+    let search_focused = active && words.mode == WordsMode::Search;
+    let search_style = Style::default()
+        .fg(if search_focused { ACCENT } else { MUTED })
+        .bg(if search_focused { SURFACE } else { Color::Reset });
+    let query_text = if words.query.is_empty() {
+        "Search words…".to_string()
+    } else {
+        words.query.clone()
+    };
+    let query_style = if words.query.is_empty() {
+        Style::default()
+            .fg(MUTED)
+            .bg(if search_focused { SURFACE } else { Color::Reset })
+    } else {
+        Style::default()
+            .fg(Color::Reset)
+            .bg(if search_focused { SURFACE } else { Color::Reset })
+    };
+    let mut search_spans = vec![
+        Span::styled("  / ", search_style),
+        Span::styled(query_text, query_style),
+    ];
+    if search_focused {
+        search_spans.push(Span::styled(
+            "█",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ));
+    }
+    f.render_widget(
+        Paragraph::new(Line::from(search_spans)),
         rows[0],
-        "KNOWN WORDS",
-        &char_state.known_words.to_string(),
-        ACCENT,
     );
 
-    let preview_block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(BORDER))
-        .title(Line::from(Span::styled(
-            " Preview ",
-            Style::default().fg(MUTED),
-        )))
-        .padding(Padding::horizontal(1));
-    let preview_inner = preview_block.inner(rows[2]);
-    f.render_widget(preview_block, rows[2]);
+    let header = Line::from(Span::styled(
+        format!(
+            "  {:<18} {:<18} {:<9} {}",
+            "WORD", "TRANSLATION", "TYPE", "DETAILS"
+        ),
+        Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
+    ));
+    f.render_widget(Paragraph::new(header), rows[2]);
 
-    let preview = Paragraph::new(vec![
-        Line::from(""),
-        Line::from(Span::styled(
-            "Your character will appear here.",
+    let filtered = words.filtered();
+    let visible_height = rows[3].height as usize;
+    let offset = words
+        .selected
+        .saturating_sub(visible_height.saturating_sub(1));
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if filtered.is_empty() {
+        let message = if words.items.is_empty() {
+            "  No words yet — add a word to build your dictionary."
+        } else {
+            "  No matching word."
+        };
+        lines.push(Line::from(Span::styled(
+            message.to_string(),
             Style::default().fg(MUTED),
-        )),
-        Line::from(""),
-        Line::from(Span::styled(
-            "Add words and answer challenges to help it grow.",
-            Style::default().fg(BORDER),
-        )),
-    ])
-    .alignment(Alignment::Center)
-    .wrap(Wrap { trim: true });
-    f.render_widget(preview, preview_inner);
+        )));
+    } else {
+        for (index, entry) in filtered
+            .iter()
+            .enumerate()
+            .skip(offset)
+            .take(visible_height)
+        {
+            let selected = index == words.selected;
+            let style = if selected && active {
+                Style::default()
+                    .fg(DARK)
+                    .bg(ACCENT)
+                    .add_modifier(Modifier::BOLD)
+            } else if selected {
+                Style::default()
+                    .fg(ACCENT)
+                    .bg(SURFACE)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            let marker = if selected { "▸ " } else { "  " };
+            let text = format!(
+                "{} {:<18} {:<18} {:<9} {}",
+                marker,
+                fit(&entry.word, 18),
+                fit(&entry.translation, 18),
+                word_type_label(&entry.params),
+                word_details(&entry.params)
+            );
+            lines.push(Line::from(Span::styled(text, style)));
+        }
+    }
+    f.render_widget(Paragraph::new(lines), rows[3]);
+
+    let status_line = if words.mode == WordsMode::ConfirmDelete {
+        if let Some(entry) = words.selected_entry() {
+            Line::from(Span::styled(
+                format!(
+                    "  Delete '{}'? Press y/Enter to confirm, n/Esc to cancel.",
+                    entry.word
+                ),
+                Style::default().fg(ERROR).add_modifier(Modifier::BOLD),
+            ))
+        } else {
+            Line::from("")
+        }
+    } else {
+        match &words.status {
+            Some(Status::Info(msg)) => Line::from(Span::styled(
+                format!("  ✓ {}", msg),
+                Style::default().fg(SUCCESS),
+            )),
+            Some(Status::Error(msg)) => Line::from(Span::styled(
+                format!("  ✗ {}", msg),
+                Style::default().fg(ERROR),
+            )),
+            None => Line::from(Span::styled(
+                format!("  {} / {} words", filtered.len(), words.items.len()),
+                Style::default().fg(MUTED),
+            )),
+        }
+    };
+    f.render_widget(Paragraph::new(status_line), rows[4]);
+}
+
+fn fit(value: &str, width: usize) -> String {
+    if value.chars().count() <= width {
+        value.to_string()
+    } else if width == 0 {
+        String::new()
+    } else {
+        let mut truncated: String = value.chars().take(width - 1).collect();
+        truncated.push('…');
+        truncated
+    }
 }
 
 // --- Stats ------------------------------------------------------------------
@@ -1546,7 +2072,7 @@ fn render_help(f: &mut Frame, area: Rect) {
         return;
     }
     let width = 64.min(area.width.saturating_sub(4));
-    let height = 23.min(area.height.saturating_sub(2));
+    let height = 29.min(area.height.saturating_sub(2));
     let popup = Rect {
         x: area.x + (area.width - width) / 2,
         y: area.y + (area.height - height) / 2,
@@ -1561,7 +2087,7 @@ fn render_help(f: &mut Frame, area: Rect) {
         help_line("↑↓ / ←→", "Move inside the sidebar"),
         help_line("Enter", "Open the selected section"),
         help_line("1 – 4", "Jump directly to a section (sidebar)"),
-        help_line("q", "Quit from sidebar / Character / Stats"),
+        help_line("q", "Quit from sidebar / Words / Stats"),
         Line::from(""),
         Line::from(Span::styled(
             "ADD WORD",
@@ -1578,6 +2104,16 @@ fn render_help(f: &mut Frame, area: Rect) {
         help_line("Enter", "Send answer"),
         help_line("↑ / ↓", "Change challenge kind"),
         help_line("← / →", "New challenge"),
+        Line::from(""),
+        Line::from(Span::styled(
+            "WORDS",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        )),
+        help_line("/", "Search / filter words"),
+        help_line("↑ / ↓", "Select a word"),
+        help_line("Enter", "Edit the selected word"),
+        help_line("d", "Delete the selected word"),
+        help_line("Esc", "Clear search / cancel edit"),
         Line::from(""),
         Line::from(Span::styled(
             "Ctrl+C always quits · F1 opens this help",
@@ -1611,4 +2147,71 @@ fn help_line(key: &str, description: &str) -> Line<'static> {
         ),
         Span::styled(description.to_string(), Style::default().fg(Color::Reset)),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn noun(id: i64, word: &str, translation: &str) -> WordEntry {
+        WordEntry {
+            id,
+            word: word.to_string(),
+            translation: translation.to_string(),
+            params: WordParams::Noun {
+                params: Noun {
+                    gender: Gender::De,
+                    plural: format!("{}en", word),
+                },
+            },
+            attempts: 0,
+            correct_attempts: 0,
+        }
+    }
+
+    fn verb(id: i64, word: &str, translation: &str, auxiliary: Auxiliary) -> WordEntry {
+        WordEntry {
+            id,
+            word: word.to_string(),
+            translation: translation.to_string(),
+            params: WordParams::Verb {
+                params: Verb {
+                    past_participle: format!("ge{}", word),
+                    auxiliary,
+                },
+            },
+            attempts: 0,
+            correct_attempts: 0,
+        }
+    }
+
+    #[test]
+    fn filter_matches_empty_query() {
+        let words = vec![noun(1, "huis", "house"), verb(2, "gaan", "to go", Auxiliary::Zijn)];
+        assert_eq!(filter_words(&words, "").len(), 2);
+        assert_eq!(filter_words(&words, "   ").len(), 2);
+    }
+
+    #[test]
+    fn filter_is_case_insensitive_and_searches_all_fields() {
+        let words = vec![
+            noun(1, "huis", "house"),
+            verb(2, "gaan", "to go", Auxiliary::Zijn),
+        ];
+        assert_eq!(filter_words(&words, "HUIS").len(), 1);
+        assert_eq!(filter_words(&words, "house").len(), 1);
+        assert_eq!(filter_words(&words, "to go").len(), 1);
+        assert_eq!(filter_words(&words, "zijn").len(), 1);
+        assert_eq!(filter_words(&words, "nomatch").len(), 0);
+    }
+
+    #[test]
+    fn filter_requires_all_tokens() {
+        let words = vec![
+            noun(1, "huis", "house"),
+            verb(2, "gaan", "to go", Auxiliary::Zijn),
+        ];
+        assert_eq!(filter_words(&words, "gaan zijn").len(), 1);
+        assert_eq!(filter_words(&words, "gaan huis").len(), 0);
+    }
 }

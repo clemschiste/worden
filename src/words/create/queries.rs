@@ -1,5 +1,5 @@
 use sqlx::SqlitePool;
-use crate::words::model::{Gender, WordParams};
+use crate::words::model::WordParams;
 
 pub async fn sql_insert_word(
   db: &SqlitePool,
@@ -37,11 +37,6 @@ pub async fn sql_insert_word(
   // verb, adj or noun table
   match word_params {
     WordParams::Noun { params } => {
-      let gender = match params.gender {
-        Gender::Het => "het",
-        Gender::De => "de"
-      };
-
       sqlx::query(
         r#"
           INSERT INTO nouns (word_id, gender, plural)
@@ -49,7 +44,7 @@ pub async fn sql_insert_word(
         "#
       )
       .bind(word_id)
-      .bind(gender)
+      .bind(params.gender.as_db_str())
       .bind(params.plural)
       .execute(&mut *tx)
       .await?;
@@ -73,12 +68,13 @@ pub async fn sql_insert_word(
     WordParams::Verb { params } => {
       sqlx::query(
         r#"
-          INSERT INTO verbs (word_id, past_participle)
-          VALUES (?, ?)
+          INSERT INTO verbs (word_id, past_participle, auxiliary)
+          VALUES (?, ?, ?)
         "#
       )
       .bind(word_id)
       .bind(params.past_participle)
+      .bind(params.auxiliary.as_db_str())
       .execute(&mut *tx)
       .await?;
     }

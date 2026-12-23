@@ -6,6 +6,7 @@ use crate::config::{AppConfig, db_connect};
 use crate::core::error::AppError;
 use crate::core::model::{Core, CoreCommand, CoreHandle, Snapshot};
 use crate::core::thread::core_loop;
+use crate::words::list::service::list_words;
 
 pub mod words;
 pub mod config;
@@ -19,13 +20,10 @@ async fn main() -> anyhow::Result<()> {
     let config = AppConfig::new("worden")?;
     let db_core = db_connect(config.database_path).await?;
 
-    let word_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM words")
-        .fetch_one(&db_core)
-        .await
-        .unwrap_or(0);
-
+    let words = list_words(&db_core).await.unwrap_or_default();
     let initial_snapshot = Snapshot {
-        word_count: word_count.max(0) as u32,
+        word_count: words.len() as u32,
+        words,
     };
 
     let (command_tx, command_rx) = mpsc::channel::<CoreCommand>(10);

@@ -4,8 +4,13 @@ use sqlx::SqlitePool;
 use tokio::sync::{mpsc::{Receiver, Sender}, oneshot, watch};
 use uuid::Uuid;
 
-use crate::{challenges::model::{Challenge, ChallengeKind, ChallengeRequest, Pair}, core::error::AppError, words::{model::WordPost, progression::service::update_word_progression}};
-use crate::words::create::service::*;
+use crate::{challenges::model::{Challenge, ChallengeKind, ChallengeRequest, Pair}, core::error::AppError, words::{model::{WordEntry, WordPost}, progression::service::update_word_progression}};
+use crate::words::{
+    create::service::*,
+    delete::service::remove_word,
+    list::service::list_words,
+    update::service::update_word,
+};
 
 pub struct Core {
     pub command_rx: Receiver<CoreCommand>,
@@ -24,12 +29,16 @@ pub struct CoreHandle {
 
 pub enum CoreCommand {
     Entry { entry: WordPost },
+    UpdateEntry { id: i64, entry: WordPost },
+    DeleteEntry { id: i64 },
     ChallengeRequest { request: ChallengeRequest },
     ChallengeResponse { id: Uuid, response: Response, oneshot: oneshot::Sender<AnswerOutcome> }
 }
 
+#[derive(Clone)]
 pub struct Snapshot {
     pub word_count: u32,
+    pub words: Vec<WordEntry>,
 }
 
 pub enum Response {
@@ -50,7 +59,19 @@ impl Core {
           // Insertion of a new word
             CoreCommand::Entry { entry } => {
               insert_word(db, entry.word, entry.translation, entry.params).await?;
-              self.snapshot_tx.send_modify(|snapshot| snapshot.word_count += 1);
+              self.refresh_snapshot(db).await?;
+            }
+
+          // Update of an existing word
+            CoreCommand::UpdateEntry { id, entry } => {
+              update_word(db, id, entry.word, entry.translation, entry.params).await?;
+              self.refresh_snapshot(db).await?;
+            }
+
+          // Removal of a word
+            CoreCommand::DeleteEntry { id } => {
+              remove_word(db, id).await?;
+              self.refresh_snapshot(db).await?;
             }
 
           // Challenges
@@ -99,6 +120,16 @@ impl Core {
     }
         Ok(())
 
+    }
+
+    pub async fn refresh_snapshot(&mut self, db: &SqlitePool) -> Result<(), AppError> {
+        let words = list_words(db).await?;
+        let snapshot = Snapshot {
+            word_count: words.len() as u32,
+            words,
+        };
+        self.snapshot_tx.send(snapshot).map_err(|_| AppError::ChannelSend)?;
+        Ok(())
     }
 
     pub async fn generate_challenge(&mut self, db: &SqlitePool, challenge_kind: &ChallengeKind, context: String) -> Result<(), AppError> {
