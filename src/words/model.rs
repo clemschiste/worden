@@ -2,9 +2,9 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
 pub struct Word {
-    id: i64,
-    word: String,
-    translation: String,
+    pub id: i64,
+    pub word: String,
+    pub translation: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -50,16 +50,21 @@ impl WordPost {
             return Err(InputError::Empty);
         }
 
-        let params = word_params.clone();
-        match word_params {
-            WordParams::Noun { params } => params.validate()?,
-            WordParams::Adjective { params } => params.validate()?,
-            WordParams::Verb { params } => params.validate()?,
+        let params = match word_params {
+            WordParams::Noun { params } => WordParams::Noun {
+                params: params.validate()?,
+            },
+            WordParams::Adjective { params } => WordParams::Adjective {
+                params: params.validate()?,
+            },
+            WordParams::Verb { params } => WordParams::Verb {
+                params: params.validate()?,
+            },
         };
 
         Ok(Self {
-            word: word.into(),
-            translation: translation.into(),
+            word: word.to_lowercase(),
+            translation: translation.to_lowercase(),
             params,
         })
     }
@@ -144,11 +149,14 @@ pub struct Noun {
 }
 
 impl Validate for Noun {
-    fn validate(&self) -> Result<(), InputError> {
+    fn validate(self) -> Result<Self, InputError> {
         if self.plural.trim().is_empty() {
             Err(InputError::Empty)
         } else {
-            Ok(())
+            Ok(Self {
+                gender: self.gender,
+                plural: self.plural.trim().to_lowercase(),
+            })
         }
     }
 }
@@ -160,11 +168,14 @@ pub struct Verb {
 }
 
 impl Validate for Verb {
-    fn validate(&self) -> Result<(), InputError> {
+    fn validate(self) -> Result<Self, InputError> {
         if self.past_participle.trim().is_empty() {
             Err(InputError::Empty)
         } else {
-            Ok(())
+            Ok(Self {
+                past_participle: self.past_participle.trim().to_lowercase(),
+                auxiliary: self.auxiliary,
+            })
         }
     }
 }
@@ -176,17 +187,20 @@ pub struct Adjective {
 }
 
 impl Validate for Adjective {
-    fn validate(&self) -> Result<(), InputError> {
+    fn validate(self) -> Result<Self, InputError> {
         if self.superlative.trim().is_empty() || self.comparative.trim().is_empty() {
             Err(InputError::Empty)
         } else {
-            Ok(())
+            Ok(Self {
+                superlative: self.superlative.trim().to_lowercase(),
+                comparative: self.comparative.trim().to_lowercase(),
+            })
         }
     }
 }
 
-pub trait Validate {
-    fn validate(&self) -> Result<(), InputError>;
+pub trait Validate: Sized {
+    fn validate(self) -> Result<Self, InputError>;
 }
 
 #[derive(Debug, PartialEq, thiserror::Error)]

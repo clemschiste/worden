@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            SELECT words.id, words.word, words.translation\n            FROM words\n            INNER JOIN verbs\n                ON verbs.word_id=words.id\n            ORDER BY RANDOM()\n            LIMIT 1;\n        ",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "words",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "word",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "words",
+            "name": "word"
+          }
+        }
+      },
+      {
+        "name": "translation",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "words",
+            "name": "translation"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "636dcac2029eb8b24b4f6a780e14b8d0d9aac6a382ee8eb6d1918e38a34ee1da"
+}

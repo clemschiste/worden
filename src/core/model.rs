@@ -4,7 +4,7 @@ use sqlx::SqlitePool;
 use tokio::sync::{mpsc::{Receiver, Sender}, oneshot, watch};
 use uuid::Uuid;
 
-use crate::{challenges::model::{Challenge, ChallengeKind, ChallengeRequest, Pair}, core::error::AppError, words::{model::{WordEntry, WordPost}, progression::service::update_word_progression}};
+use crate::{challenges::model::{AnswerSheet, Challenge, ChallengeKind, ChallengeRequest}, core::error::AppError, words::{model::{WordEntry, WordPost}, progression::service::update_word_progression}};
 use crate::words::{
     create::service::*,
     delete::service::remove_word,
@@ -17,7 +17,7 @@ pub struct Core {
     pub snapshot_tx: watch::Sender<Snapshot>,
     pub challenge_tx: Sender<Challenge>,
     pub error_tx: Sender<AppError>,
-    pub challenge_book: HashMap<Uuid, Pair>,
+    pub challenge_book: HashMap<Uuid, AnswerSheet>,
 }
 
 pub struct CoreHandle {
@@ -58,7 +58,12 @@ impl Core {
 
           // Insertion of a new word
             CoreCommand::Entry { entry } => {
-              insert_word(db, entry.word, entry.translation, entry.params).await?;
+              insert_word(
+                db,
+                entry.word,
+                entry.translation,
+                entry.params
+              ).await?;
               self.refresh_snapshot(db).await?;
             }
 
@@ -79,6 +84,7 @@ impl Core {
                 let context = match &request.kind {
                   ChallengeKind::PastParticipate => "Find the past principle of the following verb".to_string(),
                   ChallengeKind::Translate => "Find the translation for the following word.".to_string(),
+                  ChallengeKind::TranslateReverse => "Find the translation for the following word.".to_string(),
                   ChallengeKind::Article => "Chose the correct article between 'het' and 'de'".to_string(),
                 };
 
@@ -99,7 +105,7 @@ impl Core {
                   }
 
                   if let Some(truth) = self.challenge_book.get(&id) {
-                      if value == *truth.response.trim().to_lowercase() {
+                      if truth.accepted.contains(&value) {
                         self.update_word_progress(db, &id, true).await?;
                         let _ = oneshot.send(AnswerOutcome::Correct);
                       } else {
@@ -133,7 +139,7 @@ impl Core {
     }
 
     pub async fn generate_challenge(&mut self, db: &SqlitePool, challenge_kind: &ChallengeKind, context: String) -> Result<(), AppError> {
-      match Pair::from_challenge_kind(challenge_kind, db).await {
+      match AnswerSheet::from_challenge_kind(challenge_kind, db).await {
         Ok(pair) => {
           let challenge = Challenge { id: Uuid::new_v4(), context, word: pair.word.clone(), empty: false };
 
