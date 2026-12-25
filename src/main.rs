@@ -6,9 +6,11 @@ use crate::config::{AppConfig, db_connect};
 use crate::core::error::AppError;
 use crate::core::model::{Core, CoreCommand, CoreHandle, Snapshot};
 use crate::core::thread::core_loop;
+use crate::languages::service::list_languages;
 use crate::words::list::service::list_words;
 
 pub mod words;
+pub mod languages;
 pub mod config;
 pub mod challenges;
 pub mod tui;
@@ -21,9 +23,11 @@ async fn main() -> anyhow::Result<()> {
     let db_core = db_connect(config.database_path).await?;
 
     let words = list_words(&db_core).await.unwrap_or_default();
+    let languages = list_languages(&db_core).await.unwrap_or_default();
     let initial_snapshot = Snapshot {
         word_count: words.len() as u32,
         words,
+        languages,
     };
 
     let (command_tx, command_rx) = mpsc::channel::<CoreCommand>(10);

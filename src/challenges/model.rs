@@ -21,6 +21,7 @@ pub struct Challenge {
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct AnswerSheet {
+    pub word_id: i64,
     pub word: String,
     pub accepted: Vec<String>,
 }

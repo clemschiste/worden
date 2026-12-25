@@ -1,3 +1,4 @@
+use crate::languages::error::LanguageServiceError;
 use crate::words::error::WordServiceError;
 
 #[derive(Debug, thiserror::Error)]
@@ -8,6 +9,8 @@ pub enum AppError {
     Database(#[from] sqlx::Error),
     #[error(transparent)]
     WordService(#[from] WordServiceError),
+    #[error(transparent)]
+    LanguageService(#[from] LanguageServiceError),
     #[error("Failed to receive: sender dropped")]
     ChannelReceive,
     #[error("Failed to send: receiver dropped")]

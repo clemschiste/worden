@@ -10,6 +10,9 @@ challenges right in your terminal. Progress is stored locally between sessions.
 
 - Add **nouns** (`de` / `het` gender and plural), **verbs** (past participle and
   `zijn` / `hebben` auxiliary) and **adjectives** (comparative and superlative).
+- Manage **languages**: Dutch (`nl`) is seeded as the studied language, and you
+  can add translation languages (for example `fr` / `en`) from the TUI. Each
+  word is linked to a translation in the language of your choice.
 - Practise with three challenge kinds:
   - **Article** — choose the right article (`de` / `het`) for a noun;
   - **Translate** — translate a word;
@@ -87,7 +90,7 @@ Global:
 | `F1` | Open / close help |
 | `Tab` / `Shift+Tab` | Next / previous section |
 | `Esc` | Focus the sidebar |
-| `1` – `4` | Jump to a section (sidebar) |
+| `1` – `5` | Jump to a section (sidebar) |
 | `q` | Quit from sidebar, Words or Stats |
 | `Ctrl+C` | Always quit |
 
@@ -124,6 +127,16 @@ While editing:
 | `←` / `→` | Change a selector |
 | `Enter` | Save the word |
 | `Esc` | Cancel |
+
+Languages:
+
+| Key | Action |
+| --- | --- |
+| `a` | Open the add-language form |
+| `↑` / `↓` | Select a language / move between fields |
+| `←` / `→` | Change role (Studied / Translation) |
+| `Enter` | Confirm field / add language |
+| `Esc` | Cancel add form / focus the sidebar |
 
 Challenge:
 

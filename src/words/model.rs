@@ -1,52 +1,115 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, sqlx::FromRow)]
 pub struct Word {
     pub id: i64,
     pub word: String,
-    pub translation: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct WordEntry {
     pub id: i64,
     pub word: String,
-    pub translation: String,
+    pub language_code: String,
     pub params: WordParams,
+    pub translations: Vec<WordTranslationEntry>,
     pub attempts: u32,
     pub correct_attempts: u32,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct WordTranslationEntry {
+    pub id: i64,
+    pub word: String,
+    pub language_code: String,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct WordEntryPost {
+    pub entry: WordPost,
+    pub translation: WordTranslationPost,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(try_from = "RawWordPost")]
 pub struct WordPost {
     pub word: String,
-    pub translation: String,
+    pub language_code: String, // String en vrai
     pub params: WordParams,
 }
 
 #[derive(Deserialize, Serialize)]
 pub struct RawWordPost {
     word: String,
-    translation: String,
+    language_code: String,
     params: WordParams,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(try_from = "RawWordTranslationPost")]
+pub struct WordTranslationPost {
+    pub word: String,
+    pub language_code: String, // String en vrai
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct RawWordTranslationPost {
+    word: String,
+    language_code: String,
 }
 
 impl TryFrom<RawWordPost> for WordPost {
     type Error = InputError;
     fn try_from(raw: RawWordPost) -> Result<Self, InputError> {
-        Self::new(&raw.word, &raw.translation, raw.params)
+        Self::new(&raw.word, &raw.language_code, raw.params)
     }
 }
 
-impl WordPost {
-    pub fn new(word: &str, translation: &str, word_params: WordParams) -> Result<Self, InputError> {
+impl TryFrom<RawWordTranslationPost> for WordTranslationPost {
+    type Error = InputError;
+    fn try_from(raw: RawWordTranslationPost) -> Result<Self, InputError> {
+        Self::new(&raw.word, &raw.language_code)
+    }
+}
+
+impl WordTranslationPost {
+    pub fn new(word: &str, language_code: &str) -> Result<Self, InputError> {
         let word = word.trim();
         if word.is_empty() {
             return Err(InputError::Empty);
         }
-        let translation = translation.trim();
-        if translation.is_empty() {
+        let language_code = language_code.trim();
+        if language_code.is_empty() {
+            return Err(InputError::Empty);
+        }
+
+        Ok(Self {
+            word: word.to_lowercase(),
+            language_code: language_code.to_lowercase(),
+        })
+    }
+
+    pub fn word(&self) -> &str {
+        &self.word
+    }
+
+    pub fn language_code(&self) -> &str {
+        &self.language_code
+    }
+}
+
+impl WordPost {
+    pub fn new(
+        word: &str,
+        language_code: &str,
+        word_params: WordParams,
+    ) -> Result<Self, InputError> {
+        let word = word.trim();
+        if word.is_empty() {
+            return Err(InputError::Empty);
+        }
+        let language_code = language_code.trim();
+        if language_code.is_empty() {
             return Err(InputError::Empty);
         }
 
@@ -64,7 +127,7 @@ impl WordPost {
 
         Ok(Self {
             word: word.to_lowercase(),
-            translation: translation.to_lowercase(),
+            language_code: language_code.to_lowercase(),
             params,
         })
     }
@@ -73,8 +136,8 @@ impl WordPost {
         &self.word
     }
 
-    pub fn translation(&self) -> &str {
-        &self.translation
+    pub fn language_code(&self) -> &str {
+        &self.language_code
     }
 }
 

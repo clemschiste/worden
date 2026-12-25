@@ -1,15 +1,14 @@
 use sqlx::SqlitePool;
-use super::queries::sql_update_progress;
 
+use super::queries::sql_update_progress;
 use crate::words::error::WordServiceError;
 
 pub async fn update_word_progression(
-  db: &SqlitePool,
-  word: String,
-  success: bool,
+    db: &SqlitePool,
+    word_id: i64,
+    success: bool,
 ) -> Result<(), WordServiceError> {
+    sql_update_progress(db, word_id, success).await?;
 
-  sql_update_progress(db, word, success).await?;
-
-  Ok(())
+    Ok(())
 }

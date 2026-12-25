@@ -1,3 +1,3 @@
 pub mod handler;
-mod queries;
+pub(crate) mod queries;
 pub mod service;

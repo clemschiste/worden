@@ -1,9 +1,30 @@
+CREATE TABLE languages (
+    id INTEGER PRIMARY KEY,
+    code TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('studied', 'translation'))
+);
+
+INSERT INTO languages (code, name, role)
+VALUES ('nl', 'Nederlands', 'studied');
+
 CREATE TABLE words (
     id INTEGER PRIMARY KEY,
+    language_id INTEGER NOT NULL
+        REFERENCES languages(id),
     word TEXT NOT NULL,
-    translation TEXT NOT NULL,
 
-    UNIQUE (word)
+    UNIQUE (language_id, word)
+);
+
+CREATE TABLE translations (
+    id INTEGER PRIMARY KEY,
+    word_id INTEGER NOT NULL
+        REFERENCES words(id) ON DELETE CASCADE,
+    translation_word_id INTEGER NOT NULL
+        REFERENCES words(id) ON DELETE CASCADE,
+    UNIQUE(word_id, translation_word_id),
+    CHECK(word_id != translation_word_id)
 );
 
 CREATE TABLE nouns (
@@ -16,6 +37,7 @@ CREATE TABLE nouns (
 CREATE TABLE verbs (
     word_id INTEGER PRIMARY KEY REFERENCES words(id)
         ON DELETE CASCADE,
+    auxiliary TEXT NOT NULL CHECK (auxiliary IN ('zijn', 'hebben', 'both')),
     past_participle TEXT NOT NULL
 );
 

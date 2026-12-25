@@ -19,7 +19,11 @@ use crate::{
 };
 use crate::{
     core::error::AppError,
-    words::model::{Adjective, Auxiliary, Gender, Noun, Verb, WordEntry, WordParams, WordPost},
+    languages::model::{Language, LanguagePost, LanguageRole},
+    words::model::{
+        Adjective, Auxiliary, Gender, Noun, Verb, WordEntry, WordParams, WordPost,
+        WordTranslationPost,
+    },
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -53,12 +57,19 @@ enum Zone {
     AddWord,
     Challenge,
     Words,
+    Languages,
     Stats,
 }
 
 impl Zone {
-    fn all() -> [Zone; 4] {
-        [Zone::AddWord, Zone::Challenge, Zone::Words, Zone::Stats]
+    fn all() -> [Zone; 5] {
+        [
+            Zone::AddWord,
+            Zone::Challenge,
+            Zone::Words,
+            Zone::Languages,
+            Zone::Stats,
+        ]
     }
 
     fn label(&self) -> &'static str {
@@ -66,6 +77,7 @@ impl Zone {
             Zone::AddWord => "Add word",
             Zone::Challenge => "Challenge",
             Zone::Words => "Words",
+            Zone::Languages => "Languages",
             Zone::Stats => "Stats",
         }
     }
@@ -80,8 +92,20 @@ enum AppAction {
     ReloadChallenge,
 }
 
+const F_WORD_LANG: usize = 0;
+const F_WORD: usize = 1;
+const F_TRANS_LANG: usize = 2;
+const F_TRANSLATION: usize = 3;
+const F_TYPE: usize = 4;
+const F_DYN1: usize = 5;
+const F_DYN2: usize = 6;
+const F_SUBMIT: usize = 7;
+const ADD_FIELD_COUNT: usize = 8;
+
 struct AddWordState {
+    language_code: String,
     word: String,
+    translation_language_code: String,
     translation: String,
     word_type: WordType,
     noun_gender: Gender,
@@ -97,7 +121,9 @@ struct AddWordState {
 impl AddWordState {
     fn new() -> Self {
         Self {
+            language_code: "nl".to_string(),
             word: String::new(),
+            translation_language_code: String::new(),
             translation: String::new(),
             word_type: WordType::Noun,
             noun_gender: Gender::De,
@@ -106,13 +132,13 @@ impl AddWordState {
             verb_auxiliary: Auxiliary::Hebben,
             adj_superlative: String::new(),
             adj_comparative: String::new(),
-            focus: 0,
+            focus: F_WORD,
             status: None,
         }
     }
 
     fn total_fields(&self) -> usize {
-        6
+        ADD_FIELD_COUNT
     }
 
     fn dynamic_label_1(&self) -> &'static str {
@@ -147,7 +173,13 @@ impl AddWordState {
         }
     }
 
-    fn build_word_post(&self) -> Result<WordPost, String> {
+    fn build_posts(&self) -> Result<(WordPost, WordTranslationPost), String> {
+        if self.translation_language_code.trim().is_empty() {
+            return Err(
+                "no translation language configured — add one in the Languages section".to_string(),
+            );
+        }
+
         let params = match self.word_type {
             WordType::Noun => WordParams::Noun {
                 params: Noun {
@@ -168,13 +200,22 @@ impl AddWordState {
                 },
             },
         };
-        WordPost::new(&self.word, &self.translation, params).map_err(|e| e.to_string())
+        let entry = WordPost::new(&self.word, &self.language_code, params)
+            .map_err(|e| e.to_string())?;
+        let translation = WordTranslationPost::new(&self.translation, &self.translation_language_code)
+            .map_err(|e| e.to_string())?;
+
+        Ok((entry, translation))
     }
 
     fn from_entry(entry: &WordEntry) -> Self {
         let mut state = Self::new();
         state.word = entry.word.clone();
-        state.translation = entry.translation.clone();
+        state.language_code = entry.language_code.clone();
+        if let Some(first) = entry.translations.first() {
+            state.translation = first.word.clone();
+            state.translation_language_code = first.language_code.clone();
+        }
         match &entry.params {
             WordParams::Noun { params } => {
                 state.word_type = WordType::Noun;
@@ -195,16 +236,54 @@ impl AddWordState {
         state
     }
 
+    fn sync_languages(&mut self, languages: &[Language]) {
+        let studied_ok = languages.iter().any(|language| {
+            language.role == LanguageRole::Studied && language.code == self.language_code
+        });
+        if !studied_ok {
+            let fallback = languages
+                .iter()
+                .find(|language| {
+                    language.role == LanguageRole::Studied && language.code == "nl"
+                })
+                .or_else(|| {
+                    languages
+                        .iter()
+                        .find(|language| language.role == LanguageRole::Studied)
+                });
+            self.language_code = fallback.map(|l| l.code.clone()).unwrap_or_default();
+        }
+
+        let translation_ok = languages.iter().any(|language| {
+            language.role == LanguageRole::Translation
+                && language.code == self.translation_language_code
+        });
+        if !translation_ok {
+            let fallback = languages
+                .iter()
+                .find(|language| {
+                    language.role == LanguageRole::Translation && language.code == "fr"
+                })
+                .or_else(|| {
+                    languages
+                        .iter()
+                        .find(|language| language.role == LanguageRole::Translation)
+                });
+            self.translation_language_code =
+                fallback.map(|l| l.code.clone()).unwrap_or_default();
+        }
+    }
+
     fn push_char(&mut self, c: char) {
         match self.focus {
-            0 => self.word.push(c),
-            1 => self.translation.push(c),
-            3 if is_dynamic_text_1(self) => match self.word_type {
+            F_WORD => self.word.push(c),
+            F_TRANSLATION => self.translation.push(c),
+            F_DYN1 if is_dynamic_text_1(self) => match self.word_type {
                 WordType::Verb => self.verb_past_participle.push(c),
                 WordType::Adjective => self.adj_superlative.push(c),
                 _ => {}
             },
-            4 if is_dynamic_text_2(self) => match self.word_type {
+            F_DYN2 if is_dynamic_text_2(self) => match self.word_type {
                 WordType::Noun => self.noun_plural.push(c),
                 WordType::Adjective => self.adj_comparative.push(c),
                 _ => {}
@@ -215,13 +294,13 @@ impl AddWordState {
 
     fn pop_char(&mut self) {
         match self.focus {
-            0 => {
+            F_WORD => {
                 self.word.pop();
             }
-            1 => {
+            F_TRANSLATION => {
                 self.translation.pop();
             }
-            3 if is_dynamic_text_1(self) => match self.word_type {
+            F_DYN1 if is_dynamic_text_1(self) => match self.word_type {
                 WordType::Verb => {
                     self.verb_past_participle.pop();
                 }
@@ -230,7 +309,7 @@ impl AddWordState {
                 }
                 _ => {}
             },
-            4 if is_dynamic_text_2(self) => match self.word_type {
+            F_DYN2 if is_dynamic_text_2(self) => match self.word_type {
                 WordType::Noun => {
                     self.noun_plural.pop();
                 }
@@ -358,6 +437,57 @@ impl WordsState {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LanguagesMode {
+    Navigation,
+    Add,
+}
+
+struct LanguagesState {
+    items: Vec<Language>,
+    selected: usize,
+    mode: LanguagesMode,
+    code: String,
+    name: String,
+    role: LanguageRole,
+    focus: usize,
+    status: Option<Status>,
+}
+
+impl LanguagesState {
+    fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            selected: 0,
+            mode: LanguagesMode::Navigation,
+            code: String::new(),
+            name: String::new(),
+            role: LanguageRole::Translation,
+            focus: 0,
+            status: None,
+        }
+    }
+
+    fn total_fields(&self) -> usize {
+        4
+    }
+
+    fn reset_form(&mut self) {
+        self.code.clear();
+        self.name.clear();
+        self.role = LanguageRole::Translation;
+        self.focus = 0;
+    }
+
+    fn clamp_selection(&mut self) {
+        if self.items.is_empty() {
+            self.selected = 0;
+        } else if self.selected >= self.items.len() {
+            self.selected = self.items.len() - 1;
+        }
+    }
+}
+
 struct StatsState {
     word_count: u32,
 }
@@ -372,6 +502,7 @@ struct App {
     add_word: AddWordState,
     challenge: ChallengeState,
     words: WordsState,
+    languages: LanguagesState,
     stats: StatsState,
     active_zone: Zone,
     current_challenge_kind: ChallengeKind,
@@ -386,6 +517,7 @@ impl App {
             add_word: AddWordState::new(),
             challenge: ChallengeState::waiting(),
             words: WordsState::new(),
+            languages: LanguagesState::new(),
             stats: StatsState::new(),
             active_zone: Zone::AddWord,
             current_challenge_kind: ChallengeKind::all()[1],
@@ -429,10 +561,12 @@ impl App {
             return;
         }
 
-        // Esc brings focus back to the sidebar, unless a Words sub-mode
-        // (search, edit, delete confirmation) needs to handle it first.
+        // Esc brings focus back to the sidebar, unless a Words/Languages sub-mode
+        // (search, edit, delete confirmation, add form) needs to handle it first.
         if key.code == KeyCode::Esc
             && !(self.active_zone == Zone::Words && self.words.mode != WordsMode::Navigation)
+            && !(self.active_zone == Zone::Languages
+                && self.languages.mode == LanguagesMode::Add)
         {
             self.sidebar_focused = true;
             return;
@@ -442,7 +576,9 @@ impl App {
         if key.code == KeyCode::Char('?')
             && (self.active_zone == Zone::Stats
                 || (self.active_zone == Zone::Words
-                    && self.words.mode == WordsMode::Navigation))
+                    && self.words.mode == WordsMode::Navigation)
+                || (self.active_zone == Zone::Languages
+                    && self.languages.mode == LanguagesMode::Navigation))
         {
             self.show_help = true;
             return;
@@ -521,6 +657,29 @@ impl App {
                     }
                 }
             }
+            Zone::Languages => {
+                let mut languages = std::mem::replace(&mut self.languages, LanguagesState::new());
+                match self.handle_languages_key(key, &mut languages, core_handle) {
+                    AppAction::SwitchZone => {
+                        self.switch_zone();
+                        self.languages = languages;
+                    }
+                    AppAction::SwitchZoneBack => {
+                        self.switch_zone_back();
+                        self.languages = languages;
+                    }
+                    AppAction::Quit => {
+                        self.should_quit = true;
+                        self.languages = languages;
+                    }
+                    AppAction::None => {
+                        self.languages = languages;
+                    }
+                    AppAction::ReloadChallenge => {
+                        self.languages = languages;
+                    }
+                }
+            }
             Zone::Stats => {
                 let mut stats = std::mem::replace(&mut self.stats, StatsState::new());
                 match self.handle_stats_key(key, &mut stats) {
@@ -585,6 +744,10 @@ impl App {
                 self.sidebar_focused = false;
             }
             KeyCode::Char('4') => {
+                self.active_zone = Zone::Languages;
+                self.sidebar_focused = false;
+            }
+            KeyCode::Char('5') => {
                 self.active_zone = Zone::Stats;
                 self.sidebar_focused = false;
             }
@@ -600,7 +763,8 @@ impl App {
         self.active_zone = match self.active_zone {
             Zone::AddWord => Zone::Challenge,
             Zone::Challenge => Zone::Words,
-            Zone::Words => Zone::Stats,
+            Zone::Words => Zone::Languages,
+            Zone::Languages => Zone::Stats,
             Zone::Stats => Zone::AddWord,
         };
     }
@@ -610,7 +774,8 @@ impl App {
             Zone::AddWord => Zone::Stats,
             Zone::Challenge => Zone::AddWord,
             Zone::Words => Zone::Challenge,
-            Zone::Stats => Zone::Words,
+            Zone::Languages => Zone::Words,
+            Zone::Stats => Zone::Languages,
         };
     }
 
@@ -635,67 +800,65 @@ impl App {
             KeyCode::Down => {
                 form.focus = (form.focus + 1).min(form.total_fields() - 1);
             }
-            KeyCode::Enter => {
-                if form.focus == form.total_fields() - 1 {
+            KeyCode::Enter => match form.focus {
+                F_SUBMIT => {
                     if Self::submit_word(form, core_handle) {
                         return AppAction::ReloadChallenge;
                     }
-                } else if form.focus == 2 {
-                    self.cycle_word_type(form);
-                } else if form.focus == 3 {
-                    self.cycle_dynamic_1(form);
-                } else if form.focus == 4 {
-                    self.cycle_dynamic_2(form);
                 }
-            }
+                F_WORD_LANG => {
+                    form.language_code = cycle_language_code(
+                        &form.language_code,
+                        LanguageRole::Studied,
+                        &self.languages.items,
+                        true,
+                    );
+                }
+                F_TRANS_LANG => {
+                    form.translation_language_code = cycle_language_code(
+                        &form.translation_language_code,
+                        LanguageRole::Translation,
+                        &self.languages.items,
+                        true,
+                    );
+                }
+                F_TYPE => self.cycle_word_type(form),
+                F_DYN1 => cycle_dynamic(form, F_DYN1, true),
+                F_DYN2 => cycle_dynamic(form, F_DYN2, true),
+                _ => {}
+            },
             KeyCode::Left | KeyCode::Right => {
-                if form.focus == 2 {
-                    match key.code {
-                        KeyCode::Right => self.cycle_word_type(form),
-                        KeyCode::Left => {
-                            let types = WordType::all();
-                            let idx = types.iter().position(|t| *t == form.word_type).unwrap_or(0);
-                            form.word_type = types[(idx + types.len() - 1) % types.len()];
-                        }
-                        _ => {}
+                let forward = key.code == KeyCode::Right;
+                match form.focus {
+                    F_WORD_LANG => {
+                        form.language_code = cycle_language_code(
+                            &form.language_code,
+                            LanguageRole::Studied,
+                            &self.languages.items,
+                            forward,
+                        );
                     }
-                } else if form.focus == 3 {
-                    match form.word_type {
-                        WordType::Noun => {
-                            form.noun_gender = match form.noun_gender {
-                                Gender::De => Gender::Het,
-                                Gender::Het => Gender::De,
-                            };
-                        }
-                        WordType::Verb => {
-                            let aux = [Auxiliary::Zijn, Auxiliary::Hebben, Auxiliary::Both];
-                            let idx = aux
-                                .iter()
-                                .position(|a| *a == form.verb_auxiliary)
-                                .unwrap_or(0);
-                            match key.code {
-                                KeyCode::Right => form.verb_auxiliary = aux[(idx + 1) % aux.len()],
-                                KeyCode::Left => {
-                                    form.verb_auxiliary = aux[(idx + aux.len() - 1) % aux.len()]
-                                }
-                                _ => {}
-                            }
-                        }
-                        WordType::Adjective => {}
+                    F_TRANS_LANG => {
+                        form.translation_language_code = cycle_language_code(
+                            &form.translation_language_code,
+                            LanguageRole::Translation,
+                            &self.languages.items,
+                            forward,
+                        );
                     }
-                } else if form.focus == 4 && matches!(form.word_type, WordType::Verb) {
-                    let aux = [Auxiliary::Zijn, Auxiliary::Hebben, Auxiliary::Both];
-                    let idx = aux
-                        .iter()
-                        .position(|a| *a == form.verb_auxiliary)
-                        .unwrap_or(0);
-                    match key.code {
-                        KeyCode::Right => form.verb_auxiliary = aux[(idx + 1) % aux.len()],
-                        KeyCode::Left => {
-                            form.verb_auxiliary = aux[(idx + aux.len() - 1) % aux.len()]
-                        }
-                        _ => {}
+                    F_TYPE => {
+                        let types = WordType::all();
+                        let idx = types.iter().position(|t| *t == form.word_type).unwrap_or(0);
+                        let next = if forward {
+                            (idx + 1) % types.len()
+                        } else {
+                            (idx + types.len() - 1) % types.len()
+                        };
+                        form.word_type = types[next];
                     }
+                    F_DYN1 => cycle_dynamic(form, F_DYN1, forward),
+                    F_DYN2 => cycle_dynamic(form, F_DYN2, forward),
+                    _ => {}
                 }
             }
             KeyCode::Backspace => form.pop_char(),
@@ -711,41 +874,15 @@ impl App {
         form.word_type = types[(idx + 1) % types.len()];
     }
 
-    fn cycle_dynamic_1(&self, form: &mut AddWordState) {
-        match form.word_type {
-            WordType::Noun => {
-                form.noun_gender = match form.noun_gender {
-                    Gender::De => Gender::Het,
-                    Gender::Het => Gender::De,
-                };
-            }
-            WordType::Verb | WordType::Adjective => {}
-        }
-    }
-
-    fn cycle_dynamic_2(&self, form: &mut AddWordState) {
-        match form.word_type {
-            WordType::Verb => {
-                let aux = [Auxiliary::Zijn, Auxiliary::Hebben, Auxiliary::Both];
-                let idx = aux
-                    .iter()
-                    .position(|a| *a == form.verb_auxiliary)
-                    .unwrap_or(0);
-                form.verb_auxiliary = aux[(idx + 1) % aux.len()];
-            }
-            _ => {}
-        }
-    }
-
     fn submit_word(form: &mut AddWordState, core_handle: &CoreHandle) -> bool {
-        match form.build_word_post() {
-            Ok(entry) => match core_handle
+        match form.build_posts() {
+            Ok((entry, translation)) => match core_handle
                 .command_tx
-                .try_send(CoreCommand::Entry { entry })
+                .try_send(CoreCommand::Entry { entry, translation })
             {
                 Ok(()) => {
                     *form = AddWordState::new();
-                    form.status = Some(Status::Info("Word added successfully.".into()));
+                    form.status = Some(Status::Info("Word/translation saved successfully.".into()));
                     true
                 }
                 Err(_) => {
@@ -995,25 +1132,26 @@ impl App {
             }
             KeyCode::Left => {
                 if let Some(editor) = words.editor.as_mut() {
-                    cycle_edit_selector(&mut editor.form, false);
+                    cycle_edit_selector(&mut editor.form, false, &self.languages.items);
                 }
             }
             KeyCode::Right => {
                 if let Some(editor) = words.editor.as_mut() {
-                    cycle_edit_selector(&mut editor.form, true);
+                    cycle_edit_selector(&mut editor.form, true, &self.languages.items);
                 }
             }
             KeyCode::Enter => {
                 let mut updated = false;
                 if let Some(editor) = words.editor.as_mut() {
-                    if editor.form.focus == editor.form.total_fields() - 1 {
-                        match editor.form.build_word_post() {
-                            Ok(entry) => {
+                    if editor.form.focus == F_SUBMIT {
+                        match editor.form.build_posts() {
+                            Ok((entry, translation)) => {
                                 let id = editor.id;
-                                match core_handle
-                                    .command_tx
-                                    .try_send(CoreCommand::UpdateEntry { id, entry })
-                                {
+                                match core_handle.command_tx.try_send(CoreCommand::UpdateEntry {
+                                    id,
+                                    entry,
+                                    translation,
+                                }) {
                                     Ok(()) => updated = true,
                                     Err(_) => {
                                         editor.form.status = Some(Status::Error(
@@ -1028,7 +1166,7 @@ impl App {
                             }
                         }
                     } else {
-                        cycle_edit_selector(&mut editor.form, true);
+                        cycle_edit_selector(&mut editor.form, true, &self.languages.items);
                     }
                 }
                 if updated {
@@ -1064,6 +1202,114 @@ impl App {
         }
     }
 
+    // --- Languages zone -----------------------------------------------------
+
+    fn handle_languages_key(
+        &mut self,
+        key: KeyEvent,
+        languages: &mut LanguagesState,
+        core_handle: &CoreHandle,
+    ) -> AppAction {
+        match key.code {
+            KeyCode::Tab => return AppAction::SwitchZone,
+            KeyCode::BackTab => return AppAction::SwitchZoneBack,
+            _ => {}
+        }
+
+        match languages.mode {
+            LanguagesMode::Navigation => match key.code {
+                KeyCode::Up => {
+                    languages.selected = languages.selected.saturating_sub(1);
+                }
+                KeyCode::Down => {
+                    if !languages.items.is_empty()
+                        && languages.selected + 1 < languages.items.len()
+                    {
+                        languages.selected += 1;
+                    }
+                }
+                KeyCode::Char('a') | KeyCode::Char('A') => {
+                    languages.mode = LanguagesMode::Add;
+                    languages.status = None;
+                    languages.reset_form();
+                }
+                KeyCode::Char('q') | KeyCode::Char('Q') => return AppAction::Quit,
+                _ => {}
+            },
+            LanguagesMode::Add => match key.code {
+                KeyCode::Esc => {
+                    languages.mode = LanguagesMode::Navigation;
+                    languages.reset_form();
+                    languages.status = None;
+                }
+                KeyCode::Up => {
+                    languages.focus = languages.focus.saturating_sub(1);
+                }
+                KeyCode::Down => {
+                    languages.focus = (languages.focus + 1).min(languages.total_fields() - 1);
+                }
+                KeyCode::Left | KeyCode::Right => {
+                    if languages.focus == 2 {
+                        languages.role = match languages.role {
+                            LanguageRole::Studied => LanguageRole::Translation,
+                            LanguageRole::Translation => LanguageRole::Studied,
+                        };
+                    }
+                }
+                KeyCode::Enter => match languages.focus {
+                    0 | 1 => {
+                        languages.focus = (languages.focus + 1).min(languages.total_fields() - 1);
+                    }
+                    2 => languages.role = match languages.role {
+                        LanguageRole::Studied => LanguageRole::Translation,
+                        LanguageRole::Translation => LanguageRole::Studied,
+                    },
+                    3 => {
+                        match LanguagePost::new(&languages.code, &languages.name, languages.role) {
+                            Ok(language) => match core_handle
+                                .command_tx
+                                .try_send(CoreCommand::AddLanguage { language })
+                            {
+                                Ok(()) => {
+                                    languages.mode = LanguagesMode::Navigation;
+                                    languages.reset_form();
+                                    languages.status =
+                                        Some(Status::Info("Language added successfully.".into()));
+                                }
+                                Err(_) => {
+                                    languages.status = Some(Status::Error(
+                                        "Failed to send command to core.".into(),
+                                    ));
+                                }
+                            },
+                            Err(e) => {
+                                languages.status =
+                                    Some(Status::Error(format!("Validation error: {}", e)));
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                KeyCode::Backspace => match languages.focus {
+                    0 => {
+                        languages.code.pop();
+                    }
+                    1 => {
+                        languages.name.pop();
+                    }
+                    _ => {}
+                },
+                KeyCode::Char(c) => match languages.focus {
+                    0 => languages.code.push(c),
+                    1 => languages.name.push(c),
+                    _ => {}
+                },
+                _ => {}
+            },
+        }
+        AppAction::None
+    }
+
     // --- Stats zone ---------------------------------------------------------
 
     fn handle_stats_key(&mut self, key: KeyEvent, _stats: &mut StatsState) -> AppAction {
@@ -1091,48 +1337,111 @@ fn is_dynamic_text_2(form: &AddWordState) -> bool {
     matches!(form.word_type, WordType::Noun | WordType::Adjective)
 }
 
+fn cycle_language_code(
+    current: &str,
+    role: LanguageRole,
+    languages: &[Language],
+    forward: bool,
+) -> String {
+    let options: Vec<&Language> = languages
+        .iter()
+        .filter(|language| language.role == role)
+        .collect();
+    if options.is_empty() {
+        return String::new();
+    }
+    let idx = options.iter().position(|language| language.code == current);
+    let next = match idx {
+        Some(idx) => {
+            if forward {
+                (idx + 1) % options.len()
+            } else {
+                (idx + options.len() - 1) % options.len()
+            }
+        }
+        None => {
+            if forward {
+                0
+            } else {
+                options.len() - 1
+            }
+        }
+    };
+    options[next].code.clone()
+}
+
+fn cycle_dynamic(form: &mut AddWordState, field: usize, forward: bool) {
+    match (field, form.word_type) {
+        (F_DYN1, WordType::Noun) => {
+            form.noun_gender = match form.noun_gender {
+                Gender::De => Gender::Het,
+                Gender::Het => Gender::De,
+            };
+        }
+        (F_DYN2, WordType::Verb) => {
+            let aux = [Auxiliary::Zijn, Auxiliary::Hebben, Auxiliary::Both];
+            let idx = aux
+                .iter()
+                .position(|a| *a == form.verb_auxiliary)
+                .unwrap_or(0);
+            let next = if forward {
+                (idx + 1) % aux.len()
+            } else {
+                (idx + aux.len() - 1) % aux.len()
+            };
+            form.verb_auxiliary = aux[next];
+        }
+        _ => {}
+    }
+}
+
+fn language_display(code: &str, languages: &[Language]) -> String {
+    if code.is_empty() {
+        return "— none —".to_string();
+    }
+    match languages.iter().find(|language| language.code == code) {
+        Some(language) => format!("{} ({})", language.code, language.name),
+        None => code.to_string(),
+    }
+}
+
 fn move_edit_focus(form: &mut AddWordState, down: bool) {
     let last = form.total_fields() - 1;
     if down {
         form.focus = match form.focus {
-            1 => 3,
+            F_TRANSLATION => F_DYN1,
             focus if focus >= last => last,
             focus => focus + 1,
         };
     } else {
         form.focus = match form.focus {
-            3 => 1,
+            F_DYN1 => F_TRANSLATION,
             0 => 0,
             focus => focus - 1,
         };
     }
 }
 
-fn cycle_edit_selector(form: &mut AddWordState, forward: bool) {
+fn cycle_edit_selector(form: &mut AddWordState, forward: bool, languages: &[Language]) {
     match form.focus {
-        3 => {
-            if matches!(form.word_type, WordType::Noun) {
-                form.noun_gender = match form.noun_gender {
-                    Gender::De => Gender::Het,
-                    Gender::Het => Gender::De,
-                };
-            }
+        F_WORD_LANG => {
+            form.language_code = cycle_language_code(
+                &form.language_code,
+                LanguageRole::Studied,
+                languages,
+                forward,
+            );
         }
-        4 => {
-            if matches!(form.word_type, WordType::Verb) {
-                let aux = [Auxiliary::Zijn, Auxiliary::Hebben, Auxiliary::Both];
-                let idx = aux
-                    .iter()
-                    .position(|a| *a == form.verb_auxiliary)
-                    .unwrap_or(0);
-                let next = if forward {
-                    (idx + 1) % aux.len()
-                } else {
-                    (idx + aux.len() - 1) % aux.len()
-                };
-                form.verb_auxiliary = aux[next];
-            }
+        F_TRANS_LANG => {
+            form.translation_language_code = cycle_language_code(
+                &form.translation_language_code,
+                LanguageRole::Translation,
+                languages,
+                forward,
+            );
         }
+        F_DYN1 => cycle_dynamic(form, F_DYN1, forward),
+        F_DYN2 => cycle_dynamic(form, F_DYN2, forward),
         _ => {}
     }
 }
@@ -1142,10 +1451,17 @@ fn matches_query(entry: &WordEntry, query: &str) -> bool {
     if query.is_empty() {
         return true;
     }
+    let translations = entry
+        .translations
+        .iter()
+        .map(|translation| format!("{} {}", translation.word, translation.language_code))
+        .collect::<Vec<_>>()
+        .join(" ");
     let haystack = format!(
-        "{} {} {} {}",
+        "{} {} {} {} {}",
         entry.word,
-        entry.translation,
+        entry.language_code,
+        translations,
         word_type_label(&entry.params),
         word_details(&entry.params)
     )
@@ -1243,12 +1559,18 @@ impl CoreHandle {
                 app.reload_challenge(&self);
             }
 
-            // Keep the word list and count shown in Words / Stats in sync with the core.
+            // Keep the word list, languages and count shown in the TUI in sync with the core.
             let snapshot = self.snapshot_rx.borrow().clone();
             app.stats.word_count = snapshot.word_count;
             app.words.items = snapshot.words;
+            app.languages.items = snapshot.languages;
+            app.languages.clamp_selection();
             let filtered_count = app.words.filtered_count();
             app.words.clamp_selection(filtered_count);
+            app.add_word.sync_languages(&app.languages.items);
+            if let Some(editor) = app.words.editor.as_mut() {
+                editor.form.sync_languages(&app.languages.items);
+            }
 
             while let Ok(error) = self.error_rx.try_recv() {
                 let message = error.to_string();
@@ -1262,6 +1584,9 @@ impl CoreHandle {
                     }
                     Zone::AddWord => {
                         app.add_word.status = Some(Status::Error(message));
+                    }
+                    Zone::Languages => {
+                        app.languages.status = Some(Status::Error(message));
                     }
                     _ => {}
                 }
@@ -1442,11 +1767,14 @@ fn render_top_tabs(f: &mut Frame, area: Rect, app: &App) {
 fn render_pane(f: &mut Frame, area: Rect, app: &App) {
     let active = !app.sidebar_focused;
     match app.active_zone {
-        Zone::AddWord => render_add_word(f, area, &app.add_word, active),
+        Zone::AddWord => {
+            render_add_word(f, area, &app.add_word, active, &app.languages.items)
+        }
         Zone::Challenge => {
             render_challenge(f, area, &app.challenge, active, &app.current_challenge_kind)
         }
-        Zone::Words => render_words(f, area, &app.words, active),
+        Zone::Words => render_words(f, area, &app.words, active, &app.languages.items),
+        Zone::Languages => render_languages(f, area, &app.languages, active),
         Zone::Stats => render_stats(f, area, &app.stats, active),
     }
 }
@@ -1456,7 +1784,7 @@ fn render_footer(f: &mut Frame, area: Rect, app: &App) {
         vec![
             ("↑↓", "select"),
             ("Enter", "open"),
-            ("1–4", "jump"),
+            ("1–5", "jump"),
             ("q", "quit"),
             ("F1", "help"),
         ]
@@ -1502,6 +1830,20 @@ fn render_footer(f: &mut Frame, area: Rect, app: &App) {
                     ("Esc", "cancel"),
                 ],
             },
+            Zone::Languages => match app.languages.mode {
+                LanguagesMode::Navigation => vec![
+                    ("↑↓", "select"),
+                    ("a", "add"),
+                    ("Tab", "section"),
+                    ("Esc", "menu"),
+                ],
+                LanguagesMode::Add => vec![
+                    ("↑↓", "field"),
+                    ("←→", "role"),
+                    ("Enter", "confirm/add"),
+                    ("Esc", "cancel"),
+                ],
+            },
             Zone::Stats => vec![
                 ("Tab", "section"),
                 ("Esc", "menu"),
@@ -1530,8 +1872,14 @@ fn render_footer(f: &mut Frame, area: Rect, app: &App) {
 
 // --- Add word ---------------------------------------------------------------
 
-fn render_add_word(f: &mut Frame, area: Rect, form: &AddWordState, active: bool) {
-    render_word_form(f, area, "Add a word", form, active, false);
+fn render_add_word(
+    f: &mut Frame,
+    area: Rect,
+    form: &AddWordState,
+    active: bool,
+    languages: &[Language],
+) {
+    render_word_form(f, area, "Add a word", form, active, false, languages);
 }
 
 fn render_word_form(
@@ -1541,6 +1889,7 @@ fn render_word_form(
     form: &AddWordState,
     active: bool,
     type_locked: bool,
+    languages: &[Language],
 ) {
     let block = panel_block(title, active);
     let inner = block.inner(area);
@@ -1549,7 +1898,9 @@ fn render_word_form(
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
+            Constraint::Length(1), // Word language
             Constraint::Length(1), // Word
+            Constraint::Length(1), // Translation language
             Constraint::Length(1), // Translation
             Constraint::Length(1), // Spacer
             Constraint::Length(1), // Type
@@ -1563,43 +1914,66 @@ fn render_word_form(
         .split(inner);
 
     let focus = form.focus;
-    render_form_row(f, rows[0], "Word", &form.word, focus == 0 && active, false);
+    render_form_row(
+        f,
+        rows[0],
+        "Word language",
+        &language_display(&form.language_code, languages),
+        focus == F_WORD_LANG && active,
+        true,
+    );
     render_form_row(
         f,
         rows[1],
+        "Word",
+        &form.word,
+        focus == F_WORD && active,
+        false,
+    );
+    render_form_row(
+        f,
+        rows[2],
+        "Translation language",
+        &language_display(&form.translation_language_code, languages),
+        focus == F_TRANS_LANG && active,
+        true,
+    );
+    render_form_row(
+        f,
+        rows[3],
         "Translation",
         &form.translation,
-        focus == 1 && active,
+        focus == F_TRANSLATION && active,
         false,
     );
 
     render_form_row(
         f,
-        rows[3],
+        rows[5],
         "Type",
         form.word_type.label(),
-        focus == 2 && active,
+        focus == F_TYPE && active,
         !type_locked,
     );
 
     render_form_row(
         f,
-        rows[4],
+        rows[6],
         form.dynamic_label_1(),
         &form.dynamic_value_1(),
-        focus == 3 && active,
+        focus == F_DYN1 && active,
         !is_dynamic_text_1(form),
     );
     render_form_row(
         f,
-        rows[5],
+        rows[7],
         form.dynamic_label_2(),
         &form.dynamic_value_2(),
-        focus == 4 && active,
+        focus == F_DYN2 && active,
         !is_dynamic_text_2(form),
     );
 
-    let submit_focused = focus == form.total_fields() - 1 && active;
+    let submit_focused = focus == F_SUBMIT && active;
     let submit_style = if submit_focused {
         Style::default()
             .fg(DARK)
@@ -1617,7 +1991,7 @@ fn render_word_form(
         Span::styled(if submit_focused { "▸ " } else { "  " }, submit_style),
         Span::styled(submit_label, submit_style),
     ]);
-    f.render_widget(Paragraph::new(submit), rows[7]);
+    f.render_widget(Paragraph::new(submit), rows[9]);
 
     let status_line = match &form.status {
         Some(Status::Info(msg)) => Line::from(Span::styled(
@@ -1630,7 +2004,7 @@ fn render_word_form(
         )),
         None => Line::from(""),
     };
-    f.render_widget(Paragraph::new(status_line), rows[9]);
+    f.render_widget(Paragraph::new(status_line), rows[11]);
 }
 
 fn render_form_row(
@@ -1822,14 +2196,20 @@ fn render_challenge(
 
 // --- Words ------------------------------------------------------------------
 
-fn render_words(f: &mut Frame, area: Rect, words: &WordsState, active: bool) {
+fn render_words(
+    f: &mut Frame,
+    area: Rect,
+    words: &WordsState,
+    active: bool,
+    languages: &[Language],
+) {
     let block = panel_block("Words", active);
     let inner = block.inner(area);
     f.render_widget(block, area);
 
     if words.mode == WordsMode::Edit {
         if let Some(editor) = words.editor.as_ref() {
-            render_word_form(f, inner, "Edit word", &editor.form, active, true);
+            render_word_form(f, inner, "Edit word", &editor.form, active, true, languages);
         }
         return;
     }
@@ -1880,8 +2260,8 @@ fn render_words(f: &mut Frame, area: Rect, words: &WordsState, active: bool) {
 
     let header = Line::from(Span::styled(
         format!(
-            "  {:<18} {:<18} {:<9} {}",
-            "WORD", "TRANSLATION", "TYPE", "DETAILS"
+            "  {:<16} {:<4} {:<24} {:<9} {}",
+            "WORD", "LANG", "TRANSLATION", "TYPE", "DETAILS"
         ),
         Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
     ));
@@ -1926,11 +2306,20 @@ fn render_words(f: &mut Frame, area: Rect, words: &WordsState, active: bool) {
                 Style::default()
             };
             let marker = if selected { "▸ " } else { "  " };
+            let translation_summary = entry
+                .translations
+                .iter()
+                .map(|translation| {
+                    format!("{}: {}", translation.language_code, translation.word)
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
             let text = format!(
-                "{} {:<18} {:<18} {:<9} {}",
+                "{} {:<16} {:<4} {:<24} {:<9} {}",
                 marker,
-                fit(&entry.word, 18),
-                fit(&entry.translation, 18),
+                fit(&entry.word, 16),
+                fit(&entry.language_code, 4),
+                fit(&translation_summary, 24),
                 word_type_label(&entry.params),
                 word_details(&entry.params)
             );
@@ -1968,6 +2357,162 @@ fn render_words(f: &mut Frame, area: Rect, words: &WordsState, active: bool) {
         }
     };
     f.render_widget(Paragraph::new(status_line), rows[4]);
+}
+
+// --- Languages --------------------------------------------------------------
+
+fn render_languages(f: &mut Frame, area: Rect, languages: &LanguagesState, active: bool) {
+    let block = panel_block("Languages", active);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    if languages.mode == LanguagesMode::Add {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1), // Code
+                Constraint::Length(1), // Name
+                Constraint::Length(1), // Role
+                Constraint::Length(1), // Spacer
+                Constraint::Length(1), // Submit
+                Constraint::Length(1), // Spacer
+                Constraint::Length(1), // Status
+            ])
+            .split(inner);
+
+        let focus = languages.focus;
+        render_form_row(
+            f,
+            rows[0],
+            "Code",
+            &languages.code,
+            focus == 0 && active,
+            false,
+        );
+        render_form_row(
+            f,
+            rows[1],
+            "Name",
+            &languages.name,
+            focus == 1 && active,
+            false,
+        );
+        render_form_row(
+            f,
+            rows[2],
+            "Role",
+            languages.role.label(),
+            focus == 2 && active,
+            true,
+        );
+
+        let submit_focused = focus == 3 && active;
+        let submit_style = if submit_focused {
+            Style::default()
+                .fg(DARK)
+                .bg(ACCENT)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(ACCENT).bg(SURFACE)
+        };
+        let submit = Line::from(vec![
+            Span::styled(if submit_focused { "▸ " } else { "  " }, submit_style),
+            Span::styled(" Add language (Enter) ", submit_style),
+        ]);
+        f.render_widget(Paragraph::new(submit), rows[4]);
+
+        let status_line = match &languages.status {
+            Some(Status::Info(msg)) => Line::from(Span::styled(
+                format!("  ✓ {}", msg),
+                Style::default().fg(SUCCESS),
+            )),
+            Some(Status::Error(msg)) => Line::from(Span::styled(
+                format!("  ✗ {}", msg),
+                Style::default().fg(ERROR),
+            )),
+            None => Line::from(""),
+        };
+        f.render_widget(Paragraph::new(status_line), rows[6]);
+        return;
+    }
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1), // Spacer
+            Constraint::Length(1), // Header
+            Constraint::Min(0),    // List
+            Constraint::Length(1), // Status
+        ])
+        .split(inner);
+
+    let header = Line::from(Span::styled(
+        format!("  {:<8} {:<24} {}", "CODE", "NAME", "ROLE"),
+        Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
+    ));
+    f.render_widget(Paragraph::new(header), rows[1]);
+
+    let visible_height = rows[2].height as usize;
+    let offset = languages
+        .selected
+        .saturating_sub(visible_height.saturating_sub(1));
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if languages.items.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  No languages yet — press a to add one.",
+            Style::default().fg(MUTED),
+        )));
+    } else {
+        for (index, language) in languages
+            .items
+            .iter()
+            .enumerate()
+            .skip(offset)
+            .take(visible_height)
+        {
+            let selected = index == languages.selected;
+            let style = if selected && active {
+                Style::default()
+                    .fg(DARK)
+                    .bg(ACCENT)
+                    .add_modifier(Modifier::BOLD)
+            } else if selected {
+                Style::default()
+                    .fg(ACCENT)
+                    .bg(SURFACE)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            let marker = if selected { "▸ " } else { "  " };
+            let text = format!(
+                "{} {:<8} {:<24} {}",
+                marker,
+                fit(&language.code, 8),
+                fit(&language.name, 24),
+                language.role.label()
+            );
+            lines.push(Line::from(Span::styled(text, style)));
+        }
+    }
+    f.render_widget(Paragraph::new(lines), rows[2]);
+
+    let status_line = match &languages.status {
+        Some(Status::Info(msg)) => Line::from(Span::styled(
+            format!("  ✓ {}", msg),
+            Style::default().fg(SUCCESS),
+        )),
+        Some(Status::Error(msg)) => Line::from(Span::styled(
+            format!("  ✗ {}", msg),
+            Style::default().fg(ERROR),
+        )),
+        None => Line::from(Span::styled(
+            format!("  {} languages · press a to add", languages.items.len()),
+            Style::default().fg(MUTED),
+        )),
+    };
+    f.render_widget(Paragraph::new(status_line), rows[3]);
 }
 
 fn fit(value: &str, width: usize) -> String {
@@ -2072,7 +2617,7 @@ fn render_help(f: &mut Frame, area: Rect) {
         return;
     }
     let width = 64.min(area.width.saturating_sub(4));
-    let height = 29.min(area.height.saturating_sub(2));
+    let height = 34.min(area.height.saturating_sub(2));
     let popup = Rect {
         x: area.x + (area.width - width) / 2,
         y: area.y + (area.height - height) / 2,
@@ -2086,7 +2631,7 @@ fn render_help(f: &mut Frame, area: Rect) {
         help_line("Esc", "Focus the sidebar"),
         help_line("↑↓ / ←→", "Move inside the sidebar"),
         help_line("Enter", "Open the selected section"),
-        help_line("1 – 4", "Jump directly to a section (sidebar)"),
+        help_line("1 – 5", "Jump directly to a section (sidebar)"),
         help_line("q", "Quit from sidebar / Words / Stats"),
         Line::from(""),
         Line::from(Span::styled(
@@ -2114,6 +2659,14 @@ fn render_help(f: &mut Frame, area: Rect) {
         help_line("Enter", "Edit the selected word"),
         help_line("d", "Delete the selected word"),
         help_line("Esc", "Clear search / cancel edit"),
+        Line::from(""),
+        Line::from(Span::styled(
+            "LANGUAGES",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        )),
+        help_line("a", "Add a language"),
+        help_line("← / →", "Change role (Studied / Translation)"),
+        help_line("Esc", "Cancel add form"),
         Line::from(""),
         Line::from(Span::styled(
             "Ctrl+C always quits · F1 opens this help",
@@ -2152,18 +2705,24 @@ fn help_line(key: &str, description: &str) -> Line<'static> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::words::model::WordTranslationEntry;
 
     fn noun(id: i64, word: &str, translation: &str) -> WordEntry {
         WordEntry {
             id,
             word: word.to_string(),
-            translation: translation.to_string(),
+            language_code: "nl".to_string(),
             params: WordParams::Noun {
                 params: Noun {
                     gender: Gender::De,
                     plural: format!("{}en", word),
                 },
             },
+            translations: vec![WordTranslationEntry {
+                id: id + 100,
+                word: translation.to_string(),
+                language_code: "fr".to_string(),
+            }],
             attempts: 0,
             correct_attempts: 0,
         }
@@ -2173,13 +2732,18 @@ mod tests {
         WordEntry {
             id,
             word: word.to_string(),
-            translation: translation.to_string(),
+            language_code: "nl".to_string(),
             params: WordParams::Verb {
                 params: Verb {
                     past_participle: format!("ge{}", word),
                     auxiliary,
                 },
             },
+            translations: vec![WordTranslationEntry {
+                id: id + 100,
+                word: translation.to_string(),
+                language_code: "fr".to_string(),
+            }],
             attempts: 0,
             correct_attempts: 0,
         }

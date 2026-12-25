@@ -1,42 +1,47 @@
 use sqlx::SqlitePool;
-use crate::words::model::Word;
+
 use crate::challenges::model::AnswerSheet;
+use crate::words::model::Word;
 
 pub async fn sql_fetch_verb_pp(db: &SqlitePool) -> sqlx::Result<Option<AnswerSheet>> {
-    if let Some(word) = sqlx::query_as!(
-        Word,
+    let word = sqlx::query_as::<_, Word>(
         r#"
-            SELECT words.id, words.word, words.translation
+            SELECT words.id, words.word
             FROM words
+            INNER JOIN languages
+                ON languages.id = words.language_id
+                AND languages.role = 'studied'
             INNER JOIN verbs
-                ON verbs.word_id=words.id
+                ON verbs.word_id = words.id
             ORDER BY RANDOM()
-            LIMIT 1;
-        "#
+            LIMIT 1
+        "#,
     )
     .fetch_optional(db)
-    .await?
+    .await?;
 
-    &&
+    let Some(word) = word else {
+        return Ok(None);
+    };
 
-    let Some(past_participle) = sqlx::query_scalar(
+    let past_participle = sqlx::query_scalar(
         r#"
             SELECT past_participle
             FROM verbs
-            WHERE word_id = (?);
-        "#
+            WHERE word_id = ?
+        "#,
     )
     .bind(word.id)
     .fetch_optional(db)
-    .await?
-    {
-        let sheet = AnswerSheet {
-            word: word.word,
-            accepted: vec![past_participle]
-        };
-        Ok(Some(sheet))
-    } else {
-        Ok(None)
-    }
-}
+    .await?;
 
+    let Some(past_participle) = past_participle else {
+        return Ok(None);
+    };
+
+    Ok(Some(AnswerSheet {
+        word_id: word.id,
+        word: word.word,
+        accepted: vec![past_participle],
+    }))
+}
