@@ -11,8 +11,8 @@ use crate::{
     challenges::model::{AnswerSheet, Challenge, ChallengeKind, ChallengeRequest},
     core::error::AppError,
     languages::{
-        model::{Language, LanguagePost},
-        service::{add_language, list_languages},
+        model::{Language, LanguagePost, LanguageRole},
+        service::{add_language, default_language_code, list_languages, set_default_language},
     },
     words::{
         create::service::insert_entry,
@@ -55,6 +55,10 @@ pub enum CoreCommand {
     AddLanguage {
         language: LanguagePost,
     },
+    SetDefaultLanguage {
+        code: String,
+        role: LanguageRole,
+    },
     ChallengeRequest {
         request: ChallengeRequest,
     },
@@ -70,6 +74,8 @@ pub struct Snapshot {
     pub word_count: u32,
     pub words: Vec<WordEntry>,
     pub languages: Vec<Language>,
+    pub default_studied_language: Option<String>,
+    pub default_translation_language: Option<String>,
 }
 
 pub enum Response {
@@ -79,7 +85,7 @@ pub enum Response {
 
 pub enum AnswerOutcome {
     Correct,
-    Incorrect,
+    Incorrect { expected: String },
     Invalid,
 }
 
@@ -91,10 +97,7 @@ impl Core {
     ) -> Result<(), AppError> {
         match command {
             // Insertion of a new word with its translation (entered as a word also with its own language)
-            CoreCommand::Entry {
-                entry,
-                translation,
-            } => {
+            CoreCommand::Entry { entry, translation } => {
                 insert_entry(db, entry, translation).await?;
                 self.refresh_snapshot(db).await?;
             }
@@ -118,6 +121,12 @@ impl Core {
             // Addition of a language
             CoreCommand::AddLanguage { language } => {
                 add_language(db, language).await?;
+                self.refresh_snapshot(db).await?;
+            }
+
+            // Default language selection for studied / translation languages
+            CoreCommand::SetDefaultLanguage { code, role } => {
+                set_default_language(db, &code, role).await?;
                 self.refresh_snapshot(db).await?;
             }
 
@@ -158,12 +167,14 @@ impl Core {
                     }
 
                     if let Some(truth) = self.challenge_book.get(&id) {
-                        if truth.accepted.contains(&value) {
+                        let accepted = truth.accepted.contains(&value);
+                        let expected = truth.accepted.join(" / ");
+                        if accepted {
                             self.update_word_progress(db, &id, true).await?;
                             let _ = oneshot.send(AnswerOutcome::Correct);
                         } else {
                             self.update_word_progress(db, &id, false).await?;
-                            let _ = oneshot.send(AnswerOutcome::Incorrect);
+                            let _ = oneshot.send(AnswerOutcome::Incorrect { expected });
                         }
                     } else {
                         return Err(AppError::Challenge);
@@ -181,10 +192,15 @@ impl Core {
     pub async fn refresh_snapshot(&mut self, db: &SqlitePool) -> Result<(), AppError> {
         let words = list_words(db).await?;
         let languages = list_languages(db).await?;
+        let default_studied_language = default_language_code(db, LanguageRole::Studied).await?;
+        let default_translation_language =
+            default_language_code(db, LanguageRole::Translation).await?;
         let snapshot = Snapshot {
             word_count: words.len() as u32,
             words,
             languages,
+            default_studied_language,
+            default_translation_language,
         };
         self.snapshot_tx
             .send(snapshot)
@@ -391,14 +407,18 @@ mod tests {
         assert_eq!(words[0].attempts, 1);
         assert_eq!(words[0].correct_attempts, 1);
         assert_eq!(words[0].translations.len(), 2);
-        assert!(words[0]
-            .translations
-            .iter()
-            .any(|t| t.language_code == "fr" && t.word == "maison"));
-        assert!(words[0]
-            .translations
-            .iter()
-            .any(|t| t.language_code == "en" && t.word == "house"));
+        assert!(
+            words[0]
+                .translations
+                .iter()
+                .any(|t| t.language_code == "fr" && t.word == "maison")
+        );
+        assert!(
+            words[0]
+                .translations
+                .iter()
+                .any(|t| t.language_code == "en" && t.word == "house")
+        );
 
         let duplicate = insert_entry(
             &db,
@@ -444,6 +464,47 @@ mod tests {
             .find(|t| t.word == "house")
             .unwrap();
         assert_eq!(huis_house.id, woning_house.id);
+    }
+
+    #[tokio::test]
+    async fn sets_default_languages_with_role_validation() {
+        let db = test_db().await;
+
+        add_language(
+            &db,
+            LanguagePost::new("fr", "Français", LanguageRole::Translation).unwrap(),
+        )
+        .await
+        .unwrap();
+        add_language(
+            &db,
+            LanguagePost::new("en", "English", LanguageRole::Translation).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            default_language_code(&db, LanguageRole::Translation)
+                .await
+                .unwrap(),
+            None
+        );
+
+        set_default_language(&db, "en", LanguageRole::Translation)
+            .await
+            .unwrap();
+        assert_eq!(
+            default_language_code(&db, LanguageRole::Translation)
+                .await
+                .unwrap(),
+            Some("en".to_string())
+        );
+
+        let wrong_role = set_default_language(&db, "nl", LanguageRole::Translation).await;
+        assert!(matches!(
+            wrong_role,
+            Err(crate::languages::error::LanguageServiceError::WrongRole { .. })
+        ));
     }
 
     #[tokio::test]

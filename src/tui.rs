@@ -6,11 +6,11 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use ratatui::{
+    Frame, Terminal,
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap},
-    Frame, Terminal,
 };
 
 use crate::{
@@ -116,6 +116,8 @@ struct AddWordState {
     adj_comparative: String,
     focus: usize,
     status: Option<Status>,
+    /// Language selectors only appear when editing an existing word.
+    language_fields: bool,
 }
 
 impl AddWordState {
@@ -134,6 +136,7 @@ impl AddWordState {
             adj_comparative: String::new(),
             focus: F_WORD,
             status: None,
+            language_fields: false,
         }
     }
 
@@ -176,7 +179,8 @@ impl AddWordState {
     fn build_posts(&self) -> Result<(WordPost, WordTranslationPost), String> {
         if self.translation_language_code.trim().is_empty() {
             return Err(
-                "no translation language configured — add one in the Languages section".to_string(),
+                "no translation language configured — choose a default in the Languages section"
+                    .to_string(),
             );
         }
 
@@ -200,16 +204,18 @@ impl AddWordState {
                 },
             },
         };
-        let entry = WordPost::new(&self.word, &self.language_code, params)
-            .map_err(|e| e.to_string())?;
-        let translation = WordTranslationPost::new(&self.translation, &self.translation_language_code)
-            .map_err(|e| e.to_string())?;
+        let entry =
+            WordPost::new(&self.word, &self.language_code, params).map_err(|e| e.to_string())?;
+        let translation =
+            WordTranslationPost::new(&self.translation, &self.translation_language_code)
+                .map_err(|e| e.to_string())?;
 
         Ok((entry, translation))
     }
 
     fn from_entry(entry: &WordEntry) -> Self {
         let mut state = Self::new();
+        state.language_fields = true;
         state.word = entry.word.clone();
         state.language_code = entry.language_code.clone();
         if let Some(first) = entry.translations.first() {
@@ -236,6 +242,12 @@ impl AddWordState {
         state
     }
 
+    /// New words always use the default languages chosen in the Languages panel.
+    fn sync_default_languages(&mut self, studied_code: &str, translation_code: &str) {
+        self.language_code = studied_code.to_string();
+        self.translation_language_code = translation_code.to_string();
+    }
+
     fn sync_languages(&mut self, languages: &[Language]) {
         let studied_ok = languages.iter().any(|language| {
             language.role == LanguageRole::Studied && language.code == self.language_code
@@ -243,9 +255,7 @@ impl AddWordState {
         if !studied_ok {
             let fallback = languages
                 .iter()
-                .find(|language| {
-                    language.role == LanguageRole::Studied && language.code == "nl"
-                })
+                .find(|language| language.role == LanguageRole::Studied && language.code == "nl")
                 .or_else(|| {
                     languages
                         .iter()
@@ -269,8 +279,7 @@ impl AddWordState {
                         .iter()
                         .find(|language| language.role == LanguageRole::Translation)
                 });
-            self.translation_language_code =
-                fallback.map(|l| l.code.clone()).unwrap_or_default();
+            self.translation_language_code = fallback.map(|l| l.code.clone()).unwrap_or_default();
         }
     }
 
@@ -506,6 +515,8 @@ struct App {
     stats: StatsState,
     active_zone: Zone,
     current_challenge_kind: ChallengeKind,
+    default_studied_language: String,
+    default_translation_language: String,
     should_quit: bool,
     sidebar_focused: bool,
     show_help: bool,
@@ -521,6 +532,8 @@ impl App {
             stats: StatsState::new(),
             active_zone: Zone::AddWord,
             current_challenge_kind: ChallengeKind::all()[1],
+            default_studied_language: String::new(),
+            default_translation_language: String::new(),
             should_quit: false,
             sidebar_focused: false,
             show_help: false,
@@ -565,8 +578,7 @@ impl App {
         // (search, edit, delete confirmation, add form) needs to handle it first.
         if key.code == KeyCode::Esc
             && !(self.active_zone == Zone::Words && self.words.mode != WordsMode::Navigation)
-            && !(self.active_zone == Zone::Languages
-                && self.languages.mode == LanguagesMode::Add)
+            && !(self.active_zone == Zone::Languages && self.languages.mode == LanguagesMode::Add)
         {
             self.sidebar_focused = true;
             return;
@@ -575,8 +587,7 @@ impl App {
         // '?' opens help in zones without a text input.
         if key.code == KeyCode::Char('?')
             && (self.active_zone == Zone::Stats
-                || (self.active_zone == Zone::Words
-                    && self.words.mode == WordsMode::Navigation)
+                || (self.active_zone == Zone::Words && self.words.mode == WordsMode::Navigation)
                 || (self.active_zone == Zone::Languages
                     && self.languages.mode == LanguagesMode::Navigation))
         {
@@ -795,10 +806,10 @@ impl App {
                 return AppAction::SwitchZoneBack;
             }
             KeyCode::Up => {
-                form.focus = form.focus.saturating_sub(1);
+                form.focus = move_add_focus(form.focus, false);
             }
             KeyCode::Down => {
-                form.focus = (form.focus + 1).min(form.total_fields() - 1);
+                form.focus = move_add_focus(form.focus, true);
             }
             KeyCode::Enter => match form.focus {
                 F_SUBMIT => {
@@ -1093,8 +1104,7 @@ impl App {
                         .try_send(CoreCommand::DeleteEntry { id })
                     {
                         Ok(()) => {
-                            words.status =
-                                Some(Status::Info(format!("Deleted '{}'.", label)));
+                            words.status = Some(Status::Info(format!("Deleted '{}'.", label)));
                         }
                         Err(_) => {
                             words.status =
@@ -1222,8 +1232,7 @@ impl App {
                     languages.selected = languages.selected.saturating_sub(1);
                 }
                 KeyCode::Down => {
-                    if !languages.items.is_empty()
-                        && languages.selected + 1 < languages.items.len()
+                    if !languages.items.is_empty() && languages.selected + 1 < languages.items.len()
                     {
                         languages.selected += 1;
                     }
@@ -1232,6 +1241,28 @@ impl App {
                     languages.mode = LanguagesMode::Add;
                     languages.status = None;
                     languages.reset_form();
+                }
+                KeyCode::Enter => {
+                    if let Some(language) = languages.items.get(languages.selected).cloned() {
+                        match core_handle
+                            .command_tx
+                            .try_send(CoreCommand::SetDefaultLanguage {
+                                code: language.code.clone(),
+                                role: language.role,
+                            }) {
+                            Ok(()) => {
+                                languages.status = Some(Status::Info(format!(
+                                    "Default {} language set to '{}'.",
+                                    language.role.label().to_lowercase(),
+                                    language.code
+                                )));
+                            }
+                            Err(_) => {
+                                languages.status =
+                                    Some(Status::Error("Failed to send command to core.".into()));
+                            }
+                        }
+                    }
                 }
                 KeyCode::Char('q') | KeyCode::Char('Q') => return AppAction::Quit,
                 _ => {}
@@ -1260,10 +1291,12 @@ impl App {
                     0 | 1 => {
                         languages.focus = (languages.focus + 1).min(languages.total_fields() - 1);
                     }
-                    2 => languages.role = match languages.role {
-                        LanguageRole::Studied => LanguageRole::Translation,
-                        LanguageRole::Translation => LanguageRole::Studied,
-                    },
+                    2 => {
+                        languages.role = match languages.role {
+                            LanguageRole::Studied => LanguageRole::Translation,
+                            LanguageRole::Translation => LanguageRole::Studied,
+                        }
+                    }
                     3 => {
                         match LanguagePost::new(&languages.code, &languages.name, languages.role) {
                             Ok(language) => match core_handle
@@ -1405,6 +1438,41 @@ fn language_display(code: &str, languages: &[Language]) -> String {
     }
 }
 
+fn move_add_focus(focus: usize, down: bool) -> usize {
+    const FIELDS: [usize; 6] = [F_WORD, F_TRANSLATION, F_TYPE, F_DYN1, F_DYN2, F_SUBMIT];
+    let idx = FIELDS.iter().position(|f| *f == focus).unwrap_or(0);
+    if down {
+        FIELDS[(idx + 1).min(FIELDS.len() - 1)]
+    } else {
+        FIELDS[idx.saturating_sub(1)]
+    }
+}
+
+fn resolve_default_code(
+    languages: &[Language],
+    role: LanguageRole,
+    preferred: Option<&str>,
+) -> String {
+    if let Some(code) = preferred {
+        if languages
+            .iter()
+            .any(|language| language.role == role && language.code == code)
+        {
+            return code.to_string();
+        }
+    }
+    let preferred_fallback = match role {
+        LanguageRole::Studied => "nl",
+        LanguageRole::Translation => "fr",
+    };
+    languages
+        .iter()
+        .find(|language| language.role == role && language.code == preferred_fallback)
+        .or_else(|| languages.iter().find(|language| language.role == role))
+        .map(|language| language.code.clone())
+        .unwrap_or_default()
+}
+
 fn move_edit_focus(form: &mut AddWordState, down: bool) {
     let last = form.total_fields() - 1;
     if down {
@@ -1466,7 +1534,9 @@ fn matches_query(entry: &WordEntry, query: &str) -> bool {
         word_details(&entry.params)
     )
     .to_lowercase();
-    query.split_whitespace().all(|token| haystack.contains(token))
+    query
+        .split_whitespace()
+        .all(|token| haystack.contains(token))
 }
 
 fn filter_words<'a>(entries: &'a [WordEntry], query: &str) -> Vec<&'a WordEntry> {
@@ -1490,11 +1560,7 @@ fn word_details(params: &WordParams) -> String {
             format!("{} · plural {}", params.gender.as_db_str(), params.plural)
         }
         WordParams::Verb { params } => {
-            format!(
-                "{} · {}",
-                params.past_participle,
-                params.auxiliary.label()
-            )
+            format!("{} · {}", params.past_participle, params.auxiliary.label())
         }
         WordParams::Adjective { params } => {
             format!("{} · {}", params.comparative, params.superlative)
@@ -1567,7 +1633,23 @@ impl CoreHandle {
             app.languages.clamp_selection();
             let filtered_count = app.words.filtered_count();
             app.words.clamp_selection(filtered_count);
-            app.add_word.sync_languages(&app.languages.items);
+
+            let default_studied_language = resolve_default_code(
+                &app.languages.items,
+                LanguageRole::Studied,
+                snapshot.default_studied_language.as_deref(),
+            );
+            let default_translation_language = resolve_default_code(
+                &app.languages.items,
+                LanguageRole::Translation,
+                snapshot.default_translation_language.as_deref(),
+            );
+            app.default_studied_language = default_studied_language;
+            app.default_translation_language = default_translation_language;
+            app.add_word.sync_default_languages(
+                &app.default_studied_language,
+                &app.default_translation_language,
+            );
             if let Some(editor) = app.words.editor.as_mut() {
                 editor.form.sync_languages(&app.languages.items);
             }
@@ -1626,16 +1708,42 @@ const DARK: Color = Color::Rgb(17, 17, 27);
 const SUCCESS: Color = Color::Rgb(166, 227, 161);
 const ERROR: Color = Color::Rgb(243, 139, 168);
 
-fn panel_block(title: impl Into<String>, active: bool) -> Block<'static> {
+const ZONE_WORDS: Color = Color::Rgb(125, 207, 255);
+const ZONE_LANGUAGES: Color = Color::Rgb(115, 218, 202);
+const ZONE_STATS: Color = Color::Rgb(180, 190, 254);
+
+const KIND_PAST_PARTICIPLE: Color = Color::Rgb(187, 154, 247);
+const KIND_TRANSLATE: Color = Color::Rgb(122, 162, 247);
+const KIND_TRANSLATE_REVERSE: Color = Color::Rgb(158, 206, 106);
+const KIND_ARTICLE: Color = Color::Rgb(255, 158, 100);
+
+fn kind_color(kind: ChallengeKind) -> Color {
+    match kind {
+        ChallengeKind::PastParticipate => KIND_PAST_PARTICIPLE,
+        ChallengeKind::Translate => KIND_TRANSLATE,
+        ChallengeKind::TranslateReverse => KIND_TRANSLATE_REVERSE,
+        ChallengeKind::Article => KIND_ARTICLE,
+    }
+}
+
+fn type_color(params: &WordParams) -> Color {
+    match params {
+        WordParams::Noun { .. } => KIND_TRANSLATE,
+        WordParams::Verb { .. } => KIND_TRANSLATE_REVERSE,
+        WordParams::Adjective { .. } => KIND_ARTICLE,
+    }
+}
+
+fn panel_block(title: impl Into<String>, active: bool, accent: Color) -> Block<'static> {
     let title = format!(" {} ", title.into());
     Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(if active { ACCENT } else { BORDER }))
+        .border_style(Style::default().fg(if active { accent } else { BORDER }))
         .title(Line::from(Span::styled(
             title,
             Style::default()
-                .fg(if active { ACCENT } else { MUTED })
+                .fg(if active { accent } else { MUTED })
                 .add_modifier(Modifier::BOLD),
         )))
         .padding(Padding::new(1, 1, 0, 0))
@@ -1652,7 +1760,7 @@ fn ui(f: &mut Frame, app: &App) {
         ])
         .split(area);
 
-    render_header(f, chunks[0]);
+    render_header(f, chunks[0], app);
 
     if chunks[1].width >= 68 {
         let cols = Layout::default()
@@ -1677,19 +1785,55 @@ fn ui(f: &mut Frame, app: &App) {
     }
 }
 
-fn render_header(f: &mut Frame, area: Rect) {
-    let line = Line::from(vec![
+fn render_header(f: &mut Frame, area: Rect, app: &App) {
+    let left = Line::from(vec![
         Span::styled(
             "  W O R D E N",
             Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
         ),
         Span::styled("   vocabulary trainer", Style::default().fg(MUTED)),
     ]);
-    f.render_widget(Paragraph::new(line), area);
+
+    let studied = compact_language_code(&app.default_studied_language);
+    let translation = compact_language_code(&app.default_translation_language);
+    let right_width = (14 + studied.chars().count() + translation.chars().count())
+        .min(area.width as usize) as u16;
+    let translation_style = if app.default_translation_language.is_empty() {
+        Style::default().fg(ERROR).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+    };
+    let right_spans = vec![
+        Span::styled("default  ", Style::default().fg(MUTED)),
+        Span::styled(
+            studied,
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" → ", Style::default().fg(MUTED)),
+        Span::styled(translation, translation_style),
+        Span::raw("  "),
+    ];
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(0), Constraint::Length(right_width)])
+        .split(area);
+    f.render_widget(Paragraph::new(left).alignment(Alignment::Left), cols[0]);
+    f.render_widget(
+        Paragraph::new(Line::from(right_spans)).alignment(Alignment::Right),
+        cols[1],
+    );
+}
+
+fn compact_language_code(code: &str) -> String {
+    if code.is_empty() {
+        "—".to_string()
+    } else {
+        code.to_string()
+    }
 }
 
 fn render_sidebar(f: &mut Frame, area: Rect, app: &App) {
-    let block = panel_block("Menu", app.sidebar_focused);
+    let block = panel_block("Menu", app.sidebar_focused, ACCENT);
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -1767,14 +1911,19 @@ fn render_top_tabs(f: &mut Frame, area: Rect, app: &App) {
 fn render_pane(f: &mut Frame, area: Rect, app: &App) {
     let active = !app.sidebar_focused;
     match app.active_zone {
-        Zone::AddWord => {
-            render_add_word(f, area, &app.add_word, active, &app.languages.items)
-        }
+        Zone::AddWord => render_add_word(f, area, &app.add_word, active, &app.languages.items),
         Zone::Challenge => {
             render_challenge(f, area, &app.challenge, active, &app.current_challenge_kind)
         }
         Zone::Words => render_words(f, area, &app.words, active, &app.languages.items),
-        Zone::Languages => render_languages(f, area, &app.languages, active),
+        Zone::Languages => render_languages(
+            f,
+            area,
+            &app.languages,
+            active,
+            &app.default_studied_language,
+            &app.default_translation_language,
+        ),
         Zone::Stats => render_stats(f, area, &app.stats, active),
     }
 }
@@ -1819,10 +1968,7 @@ fn render_footer(f: &mut Frame, area: Rect, app: &App) {
                     ("Enter", "edit"),
                     ("Esc", "clear"),
                 ],
-                WordsMode::ConfirmDelete => vec![
-                    ("y", "confirm"),
-                    ("n", "cancel"),
-                ],
+                WordsMode::ConfirmDelete => vec![("y", "confirm"), ("n", "cancel")],
                 WordsMode::Edit => vec![
                     ("↑↓", "field"),
                     ("←→", "change"),
@@ -1833,6 +1979,7 @@ fn render_footer(f: &mut Frame, area: Rect, app: &App) {
             Zone::Languages => match app.languages.mode {
                 LanguagesMode::Navigation => vec![
                     ("↑↓", "select"),
+                    ("Enter", "set default"),
                     ("a", "add"),
                     ("Tab", "section"),
                     ("Esc", "menu"),
@@ -1891,40 +2038,77 @@ fn render_word_form(
     type_locked: bool,
     languages: &[Language],
 ) {
-    let block = panel_block(title, active);
+    let block = panel_block(title, active, ACCENT);
     let inner = block.inner(area);
     f.render_widget(block, area);
 
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
+    let mut constraints = Vec::new();
+    if form.language_fields {
+        constraints.extend([
             Constraint::Length(1), // Word language
             Constraint::Length(1), // Word
             Constraint::Length(1), // Translation language
             Constraint::Length(1), // Translation
-            Constraint::Length(1), // Spacer
-            Constraint::Length(1), // Type
-            Constraint::Length(1), // Dynamic 1
-            Constraint::Length(1), // Dynamic 2
-            Constraint::Length(1), // Spacer
-            Constraint::Length(1), // Submit
-            Constraint::Length(1), // Spacer
-            Constraint::Length(1), // Status
-        ])
+        ]);
+    } else {
+        constraints.extend([
+            Constraint::Length(1), // Default languages (read-only)
+            Constraint::Length(1), // Word
+            Constraint::Length(1), // Translation
+        ]);
+    }
+    constraints.extend([
+        Constraint::Length(1), // Spacer
+        Constraint::Length(1), // Type
+        Constraint::Length(1), // Dynamic 1
+        Constraint::Length(1), // Dynamic 2
+        Constraint::Length(1), // Spacer
+        Constraint::Length(1), // Submit
+        Constraint::Length(1), // Spacer
+        Constraint::Length(1), // Status
+    ]);
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(constraints)
         .split(inner);
 
+    let (word_row, translation_row, type_row, dyn1_row, dyn2_row, submit_row, status_row) =
+        if form.language_fields {
+            (1, 3, 5, 6, 7, 9, 11)
+        } else {
+            (1, 2, 4, 5, 6, 8, 10)
+        };
+
     let focus = form.focus;
+    if form.language_fields {
+        render_form_row(
+            f,
+            rows[0],
+            "Word language",
+            &language_display(&form.language_code, languages),
+            focus == F_WORD_LANG && active,
+            true,
+        );
+        render_form_row(
+            f,
+            rows[2],
+            "Translation language",
+            &language_display(&form.translation_language_code, languages),
+            focus == F_TRANS_LANG && active,
+            true,
+        );
+    } else {
+        let context = format!(
+            "{}  →  {}",
+            language_display(&form.language_code, languages),
+            language_display(&form.translation_language_code, languages)
+        );
+        render_form_row(f, rows[0], "Languages", &context, false, false);
+    }
+
     render_form_row(
         f,
-        rows[0],
-        "Word language",
-        &language_display(&form.language_code, languages),
-        focus == F_WORD_LANG && active,
-        true,
-    );
-    render_form_row(
-        f,
-        rows[1],
+        rows[word_row],
         "Word",
         &form.word,
         focus == F_WORD && active,
@@ -1932,15 +2116,7 @@ fn render_word_form(
     );
     render_form_row(
         f,
-        rows[2],
-        "Translation language",
-        &language_display(&form.translation_language_code, languages),
-        focus == F_TRANS_LANG && active,
-        true,
-    );
-    render_form_row(
-        f,
-        rows[3],
+        rows[translation_row],
         "Translation",
         &form.translation,
         focus == F_TRANSLATION && active,
@@ -1949,7 +2125,7 @@ fn render_word_form(
 
     render_form_row(
         f,
-        rows[5],
+        rows[type_row],
         "Type",
         form.word_type.label(),
         focus == F_TYPE && active,
@@ -1958,7 +2134,7 @@ fn render_word_form(
 
     render_form_row(
         f,
-        rows[6],
+        rows[dyn1_row],
         form.dynamic_label_1(),
         &form.dynamic_value_1(),
         focus == F_DYN1 && active,
@@ -1966,7 +2142,7 @@ fn render_word_form(
     );
     render_form_row(
         f,
-        rows[7],
+        rows[dyn2_row],
         form.dynamic_label_2(),
         &form.dynamic_value_2(),
         focus == F_DYN2 && active,
@@ -1991,7 +2167,7 @@ fn render_word_form(
         Span::styled(if submit_focused { "▸ " } else { "  " }, submit_style),
         Span::styled(submit_label, submit_style),
     ]);
-    f.render_widget(Paragraph::new(submit), rows[9]);
+    f.render_widget(Paragraph::new(submit), rows[submit_row]);
 
     let status_line = match &form.status {
         Some(Status::Info(msg)) => Line::from(Span::styled(
@@ -2004,7 +2180,7 @@ fn render_word_form(
         )),
         None => Line::from(""),
     };
-    f.render_widget(Paragraph::new(status_line), rows[11]);
+    f.render_widget(Paragraph::new(status_line), rows[status_row]);
 }
 
 fn render_form_row(
@@ -2067,7 +2243,12 @@ fn render_challenge(
     active: bool,
     current_kind: &ChallengeKind,
 ) {
-    let block = panel_block(format!("Challenge · {}", current_kind.label()), active);
+    let kind_color = kind_color(*current_kind);
+    let block = panel_block(
+        format!("Challenge · {}", current_kind.label()),
+        active,
+        kind_color,
+    );
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -2086,13 +2267,23 @@ fn render_challenge(
         ])
         .split(inner);
 
+    let pill_bg = if active { kind_color } else { BORDER };
     let kind_line = Line::from(vec![
         Span::styled("Kind  ", Style::default().fg(MUTED)),
         Span::styled(
-            format!("‹ {} ›", current_kind.label()),
+            "‹ ",
+            Style::default().fg(kind_color).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" {} ", current_kind.label()),
             Style::default()
-                .fg(if active { ACCENT } else { MUTED })
+                .fg(DARK)
+                .bg(pill_bg)
                 .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            " ›",
+            Style::default().fg(kind_color).add_modifier(Modifier::BOLD),
         ),
         Span::styled("   ↑/↓ change", Style::default().fg(MUTED)),
     ]);
@@ -2106,7 +2297,7 @@ fn render_challenge(
     let prompt_block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(BORDER))
+        .border_style(Style::default().fg(if active { kind_color } else { BORDER }))
         .padding(Padding::horizontal(1));
     let prompt_inner = prompt_block.inner(rows[4]);
     f.render_widget(prompt_block, rows[4]);
@@ -2124,7 +2315,7 @@ fn render_challenge(
     } else {
         Line::from(Span::styled(
             format!("  {}  ", chall.word),
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            Style::default().fg(kind_color).add_modifier(Modifier::BOLD),
         ))
     };
     let prompt = Paragraph::new(prompt_line).alignment(Alignment::Center);
@@ -2133,11 +2324,11 @@ fn render_challenge(
     let answer_border = if !active {
         BORDER
     } else {
-        match chall.validation {
+        match &chall.validation {
             Some(AnswerOutcome::Correct) => SUCCESS,
-            Some(AnswerOutcome::Incorrect) => ERROR,
-            Some(AnswerOutcome::Invalid) => ACCENT,
-            None => ACCENT,
+            Some(AnswerOutcome::Incorrect { .. }) => ERROR,
+            Some(AnswerOutcome::Invalid) => kind_color,
+            None => kind_color,
         }
     };
 
@@ -2161,13 +2352,13 @@ fn render_challenge(
         if active {
             spans.push(Span::styled(
                 "█",
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                Style::default().fg(kind_color).add_modifier(Modifier::BOLD),
             ));
         }
         f.render_widget(Paragraph::new(Line::from(spans)), answer_inner);
     }
 
-    let feedback = match chall.validation {
+    let feedback = match &chall.validation {
         Some(AnswerOutcome::Correct) => Line::from(vec![
             Span::styled(
                 "✓ Correct!",
@@ -2175,10 +2366,14 @@ fn render_challenge(
             ),
             Span::styled("   Loading next challenge…", Style::default().fg(MUTED)),
         ]),
-        Some(AnswerOutcome::Incorrect) => Line::from(vec![
+        Some(AnswerOutcome::Incorrect { expected }) => Line::from(vec![
             Span::styled(
                 "✗ Not quite.",
                 Style::default().fg(ERROR).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("   expected: {}", expected),
+                Style::default().fg(ACCENT_SOFT),
             ),
             Span::styled("   Loading next challenge…", Style::default().fg(MUTED)),
         ]),
@@ -2203,7 +2398,7 @@ fn render_words(
     active: bool,
     languages: &[Language],
 ) {
-    let block = panel_block("Words", active);
+    let block = panel_block("Words", active, ZONE_WORDS);
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -2228,20 +2423,28 @@ fn render_words(
     let search_focused = active && words.mode == WordsMode::Search;
     let search_style = Style::default()
         .fg(if search_focused { ACCENT } else { MUTED })
-        .bg(if search_focused { SURFACE } else { Color::Reset });
+        .bg(if search_focused {
+            SURFACE
+        } else {
+            Color::Reset
+        });
     let query_text = if words.query.is_empty() {
         "Search words…".to_string()
     } else {
         words.query.clone()
     };
     let query_style = if words.query.is_empty() {
-        Style::default()
-            .fg(MUTED)
-            .bg(if search_focused { SURFACE } else { Color::Reset })
+        Style::default().fg(MUTED).bg(if search_focused {
+            SURFACE
+        } else {
+            Color::Reset
+        })
     } else {
-        Style::default()
-            .fg(Color::Reset)
-            .bg(if search_focused { SURFACE } else { Color::Reset })
+        Style::default().fg(Color::Reset).bg(if search_focused {
+            SURFACE
+        } else {
+            Color::Reset
+        })
     };
     let mut search_spans = vec![
         Span::styled("  / ", search_style),
@@ -2253,10 +2456,7 @@ fn render_words(
             Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
         ));
     }
-    f.render_widget(
-        Paragraph::new(Line::from(search_spans)),
-        rows[0],
-    );
+    f.render_widget(Paragraph::new(Line::from(search_spans)), rows[0]);
 
     let header = Line::from(Span::styled(
         format!(
@@ -2309,21 +2509,29 @@ fn render_words(
             let translation_summary = entry
                 .translations
                 .iter()
-                .map(|translation| {
-                    format!("{}: {}", translation.language_code, translation.word)
-                })
+                .map(|translation| format!("{}: {}", translation.language_code, translation.word))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let text = format!(
-                "{} {:<16} {:<4} {:<24} {:<9} {}",
+            let type_style = if selected {
+                style
+            } else {
+                Style::default()
+                    .fg(type_color(&entry.params))
+                    .add_modifier(Modifier::BOLD)
+            };
+            let prefix = format!(
+                "{} {:<16} {:<4} {:<24} ",
                 marker,
                 fit(&entry.word, 16),
                 fit(&entry.language_code, 4),
                 fit(&translation_summary, 24),
-                word_type_label(&entry.params),
-                word_details(&entry.params)
             );
-            lines.push(Line::from(Span::styled(text, style)));
+            let type_text = format!("{:<9} ", word_type_label(&entry.params));
+            lines.push(Line::from(vec![
+                Span::styled(prefix, style),
+                Span::styled(type_text, type_style),
+                Span::styled(word_details(&entry.params), style),
+            ]));
         }
     }
     f.render_widget(Paragraph::new(lines), rows[3]);
@@ -2361,8 +2569,15 @@ fn render_words(
 
 // --- Languages --------------------------------------------------------------
 
-fn render_languages(f: &mut Frame, area: Rect, languages: &LanguagesState, active: bool) {
-    let block = panel_block("Languages", active);
+fn render_languages(
+    f: &mut Frame,
+    area: Rect,
+    languages: &LanguagesState,
+    active: bool,
+    default_studied: &str,
+    default_translation: &str,
+) {
+    let block = panel_block("Languages", active, ZONE_LANGUAGES);
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -2447,7 +2662,10 @@ fn render_languages(f: &mut Frame, area: Rect, languages: &LanguagesState, activ
         .split(inner);
 
     let header = Line::from(Span::styled(
-        format!("  {:<8} {:<24} {}", "CODE", "NAME", "ROLE"),
+        format!(
+            "  {:<8} {:<24} {:<12} {}",
+            "CODE", "NAME", "ROLE", "DEFAULT"
+        ),
         Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
     ));
     f.render_widget(Paragraph::new(header), rows[1]);
@@ -2486,14 +2704,28 @@ fn render_languages(f: &mut Frame, area: Rect, languages: &LanguagesState, activ
                 Style::default()
             };
             let marker = if selected { "▸ " } else { "  " };
+            let role_default = match language.role {
+                LanguageRole::Studied => default_studied,
+                LanguageRole::Translation => default_translation,
+            };
+            let is_default = !role_default.is_empty() && role_default == language.code;
             let text = format!(
-                "{} {:<8} {:<24} {}",
+                "{} {:<8} {:<24} {:<12}",
                 marker,
                 fit(&language.code, 8),
                 fit(&language.name, 24),
                 language.role.label()
             );
-            lines.push(Line::from(Span::styled(text, style)));
+            let star_style = if selected {
+                style
+            } else {
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+            };
+            let mut spans = vec![Span::styled(text, style)];
+            if is_default {
+                spans.push(Span::styled("★ default", star_style));
+            }
+            lines.push(Line::from(spans));
         }
     }
     f.render_widget(Paragraph::new(lines), rows[2]);
@@ -2508,7 +2740,10 @@ fn render_languages(f: &mut Frame, area: Rect, languages: &LanguagesState, activ
             Style::default().fg(ERROR),
         )),
         None => Line::from(Span::styled(
-            format!("  {} languages · press a to add", languages.items.len()),
+            format!(
+                "  {} languages · Enter: set default · a: add",
+                languages.items.len()
+            ),
             Style::default().fg(MUTED),
         )),
     };
@@ -2530,7 +2765,7 @@ fn fit(value: &str, width: usize) -> String {
 // --- Stats ------------------------------------------------------------------
 
 fn render_stats(f: &mut Frame, area: Rect, stats: &StatsState, active: bool) {
-    let block = panel_block("Stats", active);
+    let block = panel_block("Stats", active, ZONE_STATS);
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -2617,7 +2852,7 @@ fn render_help(f: &mut Frame, area: Rect) {
         return;
     }
     let width = 64.min(area.width.saturating_sub(4));
-    let height = 34.min(area.height.saturating_sub(2));
+    let height = 38.min(area.height.saturating_sub(2));
     let popup = Rect {
         x: area.x + (area.width - width) / 2,
         y: area.y + (area.height - height) / 2,
@@ -2641,6 +2876,7 @@ fn render_help(f: &mut Frame, area: Rect) {
         help_line("↑ / ↓", "Move between fields"),
         help_line("← / →", "Change a selector"),
         help_line("Enter", "Confirm selector / submit"),
+        help_line("langs", "Defaults come from Languages"),
         Line::from(""),
         Line::from(Span::styled(
             "CHALLENGE",
@@ -2665,6 +2901,7 @@ fn render_help(f: &mut Frame, area: Rect) {
             Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
         )),
         help_line("a", "Add a language"),
+        help_line("Enter", "Set as default for its role"),
         help_line("← / →", "Change role (Studied / Translation)"),
         help_line("Esc", "Cancel add form"),
         Line::from(""),
@@ -2750,8 +2987,47 @@ mod tests {
     }
 
     #[test]
+    fn resolve_default_code_prefers_configured_then_fallback() {
+        let languages = vec![
+            Language {
+                id: 1,
+                code: "nl".into(),
+                name: "Nederlands".into(),
+                role: LanguageRole::Studied,
+            },
+            Language {
+                id: 2,
+                code: "en".into(),
+                name: "English".into(),
+                role: LanguageRole::Translation,
+            },
+            Language {
+                id: 3,
+                code: "fr".into(),
+                name: "Français".into(),
+                role: LanguageRole::Translation,
+            },
+        ];
+        assert_eq!(
+            resolve_default_code(&languages, LanguageRole::Translation, Some("en")),
+            "en"
+        );
+        assert_eq!(
+            resolve_default_code(&languages, LanguageRole::Translation, Some("de")),
+            "fr"
+        );
+        assert_eq!(
+            resolve_default_code(&languages, LanguageRole::Studied, None),
+            "nl"
+        );
+    }
+
+    #[test]
     fn filter_matches_empty_query() {
-        let words = vec![noun(1, "huis", "house"), verb(2, "gaan", "to go", Auxiliary::Zijn)];
+        let words = vec![
+            noun(1, "huis", "house"),
+            verb(2, "gaan", "to go", Auxiliary::Zijn),
+        ];
         assert_eq!(filter_words(&words, "").len(), 2);
         assert_eq!(filter_words(&words, "   ").len(), 2);
     }

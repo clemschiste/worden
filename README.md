@@ -12,7 +12,10 @@ challenges right in your terminal. Progress is stored locally between sessions.
   `zijn` / `hebben` auxiliary) and **adjectives** (comparative and superlative).
 - Manage **languages**: Dutch (`nl`) is seeded as the studied language, and you
   can add translation languages (for example `fr` / `en`) from the TUI. Each
-  word is linked to a translation in the language of your choice.
+  role has a **default language** (shown top-right in the header and marked
+  `★ default` in the Languages list) used when adding new words; select a
+  language and press `Enter` to change the default. Each word is linked to a
+  translation in the language of your choice.
 - Practise with three challenge kinds:
   - **Article** — choose the right article (`de` / `het`) for a noun;
   - **Translate** — translate a word;
@@ -109,6 +112,10 @@ Add word:
 | `←` / `→` | Change a selector |
 | `Enter` | Confirm selector / submit the word |
 
+New words use the default studied and translation languages selected in the
+Languages section (displayed in the header). Language selectors are only
+shown when editing an existing word.
+
 Words (dictionary):
 
 | Key | Action |
@@ -134,8 +141,8 @@ Languages:
 | --- | --- |
 | `a` | Open the add-language form |
 | `↑` / `↓` | Select a language / move between fields |
+| `Enter` | Set the selected language as default for its role / add language |
 | `←` / `→` | Change role (Studied / Translation) |
-| `Enter` | Confirm field / add language |
 | `Esc` | Cancel add form / focus the sidebar |
 
 Challenge:

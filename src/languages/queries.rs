@@ -70,3 +70,32 @@ pub async fn sql_find_language(db: &SqlitePool, code: &str) -> sqlx::Result<Opti
 
     Ok(row.and_then(LanguageRow::into_language))
 }
+
+pub async fn sql_get_setting(db: &SqlitePool, key: &str) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar(
+        r#"
+            SELECT value
+            FROM settings
+            WHERE key = ?
+        "#,
+    )
+    .bind(key)
+    .fetch_optional(db)
+    .await
+}
+
+pub async fn sql_set_setting(db: &SqlitePool, key: &str, value: &str) -> sqlx::Result<()> {
+    sqlx::query(
+        r#"
+            INSERT INTO settings (key, value)
+            VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        "#,
+    )
+    .bind(key)
+    .bind(value)
+    .execute(db)
+    .await?;
+
+    Ok(())
+}
